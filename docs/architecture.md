@@ -108,7 +108,7 @@
 | `--headless=new` | 仅 `headless=true` 时追加 | 新版无头模式 |
 | 末尾位置参数 | 校验后的 `http/https` URL 列表或 `about:blank` | 来自 `POST /launch` 的可选 `url`（覆盖）或 profile 的 `start_urls` |
 
-> `navigator.deviceMemory` 在 Chrome 148 中由 `--fingerprint` 种子在 `8/16/32` 中选择（无独立覆盖参数）；profile 选种时应确保其值与本机内存档位一致（本机 48 GB 对应 `32`）。
+> `navigator.deviceMemory` 在 Chrome 148 中由 `--fingerprint` 种子决定（`{8,16,32}[seed % 3]`，无独立覆盖参数）；新建 Chrome profile 与 `redraw` 会自动按宿主内存档位选种，手动指定 `chrome_seed` 时由调用方保持一致。
 
 4. 以 `process_group(0)` 启动进程，使用 `.no_proxy()` 客户端每 50ms 轮询 `GET http://127.0.0.1:<port>/json/version`（默认超时 30s）。
 5. 末尾 URL 列表来自 `POST /launch` 的显式单个 `url`（覆盖），否则按 profile 的 `start_urls` 顺序传入；为空才回落 `about:blank`。Camoucat 原始 WebSocket 不自动导航，`catman_session.py` 在新 context 上按 `start_urls` 打开页面。

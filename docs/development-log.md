@@ -63,6 +63,7 @@
 
 - Chrome 启动参数现在使用宿主真实 macOS 版本、逻辑 CPU 核数，并传入 `--fingerprint-brand-version=148.0.7778.215`；同时加 `--disable-spoofing=gpu`，避免 seed 把 `Apple M4 Pro` 改成 `Apple M4`。
 - `navigator.deviceMemory` 在 Chrome 148 由 seed 决定；测试 profile 选用产生 32 GB 档位的 seed 后，实测 `hardwareConcurrency=14`、`deviceMemory=32`、GPU `Apple M4 Pro`、`platformVersion=27.3.0`、UA-CH 完整版本 `148.0.7778.215`，并在同一视频上连续播放超过 30 秒。
+- 新建 Chrome profile 与 `redraw` 不再随机抽 seed，而是读取宿主物理内存并按 `seed % 3` 选择 `{8,16,32}` 对应档位；实测新建 profile 自动得到 `deviceMemory=32`、且 `hardwareConcurrency=14`、GPU 与 UA-CH 保持一致。
 
 ### 图标设计（Candidate A 方案）
 

@@ -969,6 +969,28 @@ fn chrome_launch_args_and_bin_resolution() {
         let host_version = catman::sidecar::host_platform_version("macos");
         assert_eq!(host_version.split('.').count(), 3, "unexpected macOS version: {host_version}");
     }
+    // Chrome 148 deviceMemory = {8,16,32}[seed % 3]; auto-drawn seeds must
+    // match the host's memory bucket so new profiles stay consistent.
+    assert_eq!(catman::sidecar::device_memory_bucket_for_bytes(8 * 1024u64.pow(3)), 0);
+    assert_eq!(catman::sidecar::device_memory_bucket_for_bytes(16 * 1024u64.pow(3)), 1);
+    assert_eq!(catman::sidecar::device_memory_bucket_for_bytes(48 * 1024u64.pow(3)), 2);
+    for bucket in 0..=2u8 {
+        for _ in 0..20 {
+            let seed = catman::sidecar::draw_chrome_seed_for_device_bucket(bucket);
+            assert!(seed > 0);
+            assert_eq!(seed % 3, bucket as u32);
+            assert_eq!(
+                catman::sidecar::chrome_device_memory_for_seed(seed),
+                catman::sidecar::CHROME_DEVICE_MEMORY_VALUES[bucket as usize]
+            );
+        }
+    }
+    if let Some(bytes) = catman::sidecar::host_physical_memory_bytes() {
+        assert_eq!(
+            catman::sidecar::host_device_memory_bucket(),
+            Some(catman::sidecar::device_memory_bucket_for_bytes(bytes))
+        );
+    }
 
     // Country -> language table
     let cases = [
@@ -1086,6 +1108,7 @@ async fn chrome_profile_crud_redraw_and_patch_engine() {
     assert_eq!(created.engine, "chrome");
     let seed1 = created.chrome_seed.expect("chrome_seed must be present");
     assert!(seed1 > 0);
+    assert_eq!(seed1 % 3, catman::sidecar::desired_host_device_memory_bucket() as u32);
 
     // 2. Reject invalid seed=0 and invalid engine
     let resp = app
@@ -1155,6 +1178,7 @@ async fn chrome_profile_crud_redraw_and_patch_engine() {
     let redrawn: ChromeFingerprintSummary = body_json(resp).await;
     assert_ne!(redrawn.chrome_seed, seed1);
     assert!(redrawn.chrome_seed > 0);
+    assert_eq!(redrawn.chrome_seed % 3, catman::sidecar::desired_host_device_memory_bucket() as u32);
 
     // 5. PATCH chrome -> camoucat draws preset & clears chrome_seed; PATCH camoucat -> chrome draws new seed
     let resp = app

@@ -10,7 +10,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use rand::Rng;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use uuid::Uuid;
@@ -209,7 +208,7 @@ async fn list_profiles(State(state): State<AppState>) -> Result<Json<ProfileList
 }
 
 fn draw_chrome_seed() -> u32 {
-    rand::thread_rng().gen_range(1..=u32::MAX)
+    crate::sidecar::draw_chrome_seed_for_host()
 }
 
 async fn create_profile(

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1098,6 +1099,77 @@ pub fn chrome_platform_version(os: &str) -> &'static str {
         "linux" => "6.8.0",
         _ => "15.2.0",
     }
+}
+
+pub const CHROME_DEVICE_MEMORY_VALUES: [u32; 3] = [8, 16, 32];
+
+/// Chrome 148 maps `--fingerprint` to `navigator.deviceMemory` via `seed % 3`.
+pub fn chrome_device_memory_for_seed(seed: u32) -> u32 {
+    CHROME_DEVICE_MEMORY_VALUES[(seed % 3) as usize]
+}
+
+/// Target bucket for a host with `bytes` of RAM: 8 / 16 / 32 GB.
+pub fn device_memory_bucket_for_bytes(bytes: u64) -> u8 {
+    let gib = bytes / (1024 * 1024 * 1024);
+    if gib <= 8 {
+        0
+    } else if gib <= 16 {
+        1
+    } else {
+        2
+    }
+}
+
+#[cfg(unix)]
+pub fn host_physical_memory_bytes() -> Option<u64> {
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) };
+    if pages > 0 && page_size > 0 {
+        return Some((pages as u64).saturating_mul(page_size as u64));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(text) = String::from_utf8(output.stdout) {
+                    if let Ok(bytes) = text.trim().parse::<u64>() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub fn host_physical_memory_bytes() -> Option<u64> {
+    None
+}
+
+pub fn host_device_memory_bucket() -> Option<u8> {
+    host_physical_memory_bytes().map(device_memory_bucket_for_bytes)
+}
+
+/// Use the host's bucket when known; high-memory default keeps direct
+/// launches from producing the unrealistic 8/16 GB values on modern hosts.
+pub fn desired_host_device_memory_bucket() -> u8 {
+    host_device_memory_bucket().unwrap_or(2)
+}
+
+/// Draw a non-zero seed whose `seed % 3` selects `bucket` (0..=2).
+pub fn draw_chrome_seed_for_device_bucket(bucket: u8) -> u32 {
+    let bucket = bucket.min(2) as u64;
+    let max_k = ((u32::MAX as u64) - bucket) / 3;
+    let k = rand::thread_rng().gen_range(1..=max_k);
+    (k * 3 + bucket) as u32
+}
+
+pub fn draw_chrome_seed_for_host() -> u32 {
+    draw_chrome_seed_for_device_bucket(desired_host_device_memory_bucket())
 }
 
 /// Use the real macOS version for a native macOS profile so User-Agent
