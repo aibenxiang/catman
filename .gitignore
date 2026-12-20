@@ -1,0 +1,12 @@
+target/
+gui/src-tauri/target/
+gui/node_modules/
+engines/
+reports/
+.run/
+logs/
+*.log
+*.dmg
+*.bak*
+__pycache__/
+.DS_Store

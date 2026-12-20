@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>catman</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 class="brand">catman</h1>
+        <div class="daemon-pill" id="daemon-status">
+          <span class="status-dot dot-red" id="daemon-dot"></span>
+          <span id="daemon-text">检测中…</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-primary" id="btn-new">新建配置</button>
+        <button type="button" class="btn btn-secondary" id="btn-refresh">刷新</button>
+      </div>
+    </header>
+
+    <div class="banner banner-warn hidden" id="daemon-banner" role="status">
+      <span class="banner-text">daemon 未运行</span>
+      <button type="button" class="btn btn-warn" id="btn-start-daemon">启动 daemon</button>
+    </div>
+
+    <div class="banner banner-error hidden" id="error-banner" role="alert">
+      <span class="banner-text" id="error-banner-text"></span>
+      <button type="button" class="banner-close" id="btn-close-error" aria-label="关闭错误提示">×</button>
+    </div>
+
+    <main class="workspace">
+      <section class="panel table-panel" aria-label="配置列表">
+        <div class="panel-header">
+          <h2>配置列表</h2>
+          <span class="muted" id="profiles-count">0 个配置</span>
+        </div>
+        <div class="table-wrap">
+          <table class="profile-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>引擎</th>
+                <th>OS</th>
+                <th>代理</th>
+                <th>状态</th>
+                <th class="col-actions">操作</th>
+              </tr>
+            </thead>
+            <tbody id="profiles-tbody">
+              <tr>
+                <td colspan="6" class="empty-cell">加载中…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <aside class="panel detail-panel" aria-label="配置详情">
+        <div class="panel-header">
+          <h2>配置详情</h2>
+          <span class="muted" id="detail-subtitle">未选择</span>
+        </div>
+        <div class="detail-body" id="detail-body">
+          <div class="empty-detail">点击左侧配置行查看详情与指纹摘要</div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modal-title">新建配置</h3>
+        <button type="button" class="banner-close" id="btn-modal-close" aria-label="关闭">×</button>
+      </div>
+      <form id="profile-form" class="modal-form">
+        <div class="field">
+          <label for="field-name">名称 <span class="req">*</span></label>
+          <input id="field-name" name="name" type="text" required autocomplete="off" placeholder="例如：work-mac">
+        </div>
+
+        <div class="field">
+          <label for="field-engine">引擎</label>
+          <select id="field-engine" name="engine">
+            <option value="camoucat">camoucat</option>
+            <option value="chrome">chrome</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="field-os">OS</label>
+          <select id="field-os" name="os">
+            <option value="macos">macos</option>
+            <option value="windows">windows</option>
+            <option value="linux">linux</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="field-proxy">代理 URL</label>
+          <div class="proxy-row">
+            <input id="field-proxy" name="proxy_url" type="text" autocomplete="off" placeholder="socks5://127.0.0.1:1080">
+            <button type="button" class="btn btn-secondary" id="btn-check-proxy">检测代理</button>
+          </div>
+          <div id="proxy-check-result" class="proxy-result hidden"></div>
+        </div>
+
+        <div class="field field-checkbox">
+          <label class="checkbox-label">
+            <input id="field-headless" name="headless" type="checkbox">
+            <span>无头模式（headless）</span>
+          </label>
+        </div>
+
+        <div class="field">
+          <label for="field-notes">备注（notes）</label>
+          <textarea id="field-notes" name="notes" rows="2" placeholder="可选备注信息"></textarea>
+        </div>
+
+        <div class="field">
+          <label for="field-start-urls">起始 URL（start_urls，每行一个）</label>
+          <textarea id="field-start-urls" name="start_urls" rows="3" placeholder="https://example.com"></textarea>
+        </div>
+
+        <div id="modal-form-error" class="form-error hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="btn-modal-cancel">取消</button>
+          <button type="submit" class="btn btn-primary" id="btn-modal-save">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+This repository (`catman`) is licensed under the MIT License (see `LICENSE`).
+The source code in this repository integrates with or depends on third-party
+components that are distributed separately under their own licenses.
+
+**Important:** Browser engine binaries (`Camoucat` and `fingerprint-chromium`)
+are NOT distributed with this repository. Users must download and install
+them separately from their respective upstream releases and comply with their
+respective license terms.
+
+1. Camoucat Browser Kernel
+   - License: Mozilla Public License 2.0 (MPL-2.0)
+   - Role: Optional default browser engine (`engine = "camoucat"`), installed
+     separately via `camoucat fetch` and invoked through the local Python sidecar.
+
+2. camoucore
+   - License: MIT License
+   - Role: Python fingerprint preset and server launcher library used by
+     `sidecar/catman_sidecar.py` when running Camoucat profiles.
+
+3. fingerprint-chromium
+   - License: BSD-3-Clause License
+   - Upstream: https://github.com/adryfish/fingerprint-chromium
+   - Role: Optional Chrome-based browser engine (`engine = "chrome"`),
+     downloaded separately (tested with release 148.0.7778.215 for macOS arm64)
+     and launched directly by the `catman` daemon via CDP.
+
+4. Playwright
+   - License: Apache License 2.0
+   - Role: Browser automation protocol client (`firefox.connect` /
+     `chromium.connect_over_cdp`) and WebSocket/CDP tooling.
+
+5. Tauri (v2)
+   - License: MIT License / Apache License 2.0 (dual-licensed)
+   - Role: Desktop GUI shell framework (`gui/`).
+
+6. Rust Crate Dependencies
+   - Refer to `Cargo.toml`, `Cargo.lock`, `gui/src-tauri/Cargo.toml`, and
+     `gui/src-tauri/Cargo.lock` for the full list of Rust dependencies and
+     their respective open-source licenses.
