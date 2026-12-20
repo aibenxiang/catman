@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "catman-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs 6.0.0",
  "reqwest 0.12.28",

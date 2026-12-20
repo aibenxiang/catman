@@ -2,6 +2,27 @@
 
 All notable changes to `catman` are documented in this file.
 
+## [0.1.1] - 2026-12-20
+
+Hardening and documentation release on top of `0.1.0`.
+
+### Fixed
+- Serialized per-profile lifecycle operations across launch, stop, patch, redraw, delete, and storage-state access; daemon shutdown now blocks new operations and waits for in-flight launches before stopping.
+- Rejected proxy URL changes while a profile is running (`409 PROFILE_RUNNING`), preventing config/process drift.
+- Added monotonically increasing storage-state revisions with `ETag` / `If-Match`; stale write-back after a clear receives `412 STORAGE_STATE_STALE`. Session cleanup now always attempts save, browser close, and stop independently.
+- Made profile deletion retryable when derived data cleanup fails, and made `draw-preset` / `proxy-check` timeouts kill and reap their process trees.
+- Bound run-marker cleanup to PID + generation; stopped profiles are not marked stopped until exit is confirmed (`500 STOP_FAILED` otherwise).
+- Log files are created or reused with `0600`; logging failures emit warnings instead of being silently discarded.
+- Fixed CLI `proxy check` exit status on `ok:false`, added `--clear-start-urls`, and unified environment-path trimming across daemon and GUI.
+- Fixed GUI stale-profile detail callbacks and added confirmation before clearing storage; GUI daemon lookup no longer relies on compile-time repository paths.
+- Wired `start_urls` into Chrome launch arguments and the session helper’s fresh-context navigation.
+- Fixed detector comparison so missing/error samples are `inconclusive` (exit 3), redacted proxy credentials in reports, and wrote reports with `0600` permissions.
+- Improved release metadata and docs: `requirements.lock`, Cargo >= 1.78 / lockfile v4 notes, icon generator defaults/dependencies, npm registry URLs, `NOTICE` scope, and English/Esperanto README translations.
+
+### Tests
+- Expanded offline Rust integration coverage from 9 to 17 tests (lifecycle races, shutdown with in-flight launch, timeout process-group cleanup, ETag 412, cleanup generations, CLI parsing).
+- Added 7 offline Python tests for detector logic, credential redaction, and session cleanup paths.
+
 ## [0.1.0] - 2026-12-20
 
 Initial public release of `catman` — a local-first dual-engine fingerprint browser profile manager for macOS arm64.
