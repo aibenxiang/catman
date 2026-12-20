@@ -1,6 +1,6 @@
 [package]
 name = "catman"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Dual-engine fingerprint browser profile manager, local REST daemon, and CLI"
 license = "MIT"

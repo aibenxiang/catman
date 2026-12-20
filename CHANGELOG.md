@@ -2,6 +2,24 @@
 
 All notable changes to `catman` are documented in this file.
 
+## [0.1.2] - 2026-12-20
+
+Chrome fingerprint consistency and YouTube playback fix on top of `0.1.1`.
+
+### Added
+- Per-profile `spoof_timezone_lang` switch (default `false`) across the profile model, REST API, CLI (`--spoof-timezone-lang` / `--spoof-timezone-lang true|false`), and GUI form.
+- New Chrome profiles, `redraw`, and camoucat→chrome switches now draw a non-zero `chrome_seed` matching the host RAM bucket via Chrome 148's `deviceMemory = {8,16,32}[seed % 3]` rule.
+- Chrome launch now aligns OS/hardware fields with the host: real macOS `platformVersion`, host logical CPU count (`--fingerprint-hardware-concurrency`), matching `--fingerprint-brand-version=148.0.7778.215`, and `--disable-spoofing=gpu`.
+
+### Fixed
+- Default Chrome profiles omit `--timezone`, `--lang`, and `--accept-lang`; when toggled back from spoofing, persisted `intl.accept_languages` / `selected_languages` are removed from the profile preferences. This avoids YouTube's `ump.spsrejectfailure` at ~45–50 seconds on fingerprint-chromium 148 and keeps the host timezone/locale when spoofing is off.
+- `spoof_timezone_lang` changes are rejected while the profile is running (`409 PROFILE_RUNNING`).
+
+### Tests
+- Expanded offline Rust integration suite to 18 tests; Python suite remains 7 tests.
+- Verified in a real Chrome profile: `hardwareConcurrency=14`, `deviceMemory=32`, GPU `Apple M4 Pro`, UA-CH `platformVersion=27.3.0` / `148.0.7778.215`, and YouTube playback for >60 seconds without `ump.spsrejectfailure`.
+- Verified `cargo test/build --offline --locked`, GUI `cargo check --offline --locked`, `node --check gui/ui/app.js`, Python `py_compile`, and GUI release bundle build.
+
 ## [0.1.1] - 2026-12-20
 
 Hardening and documentation release on top of `0.1.0`.
