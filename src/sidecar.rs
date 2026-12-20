@@ -462,6 +462,14 @@ impl RuntimeManager {
                 format!("failed to create chrome profile dir {}: {e}", user_data_dir.display()),
             )
         })?;
+        if !profile.spoof_timezone_lang {
+            // `--lang` persists intl.accept_languages in Default/Preferences;
+            // clear it so a profile toggled back to host locale actually
+            // stops advertising the old spoofed language.
+            if let Err(e) = reset_chrome_profile_language_prefs(&user_data_dir) {
+                eprintln!("warning: failed to clear chrome language prefs: {e}");
+            }
+        }
 
         let log_path = storage::log_file_path(&self.data_dir, &profile.id).map_err(|e| {
             ApiError::internal("LOG_OPEN_FAILED", format!("failed to prepare log dir: {e}"))
@@ -496,6 +504,7 @@ impl RuntimeManager {
             timezone,
             country,
             proxy_url,
+            spoof_timezone_lang: profile.spoof_timezone_lang,
             user_data_dir: &user_data_dir,
             port,
             headless,
@@ -1084,6 +1093,10 @@ pub struct ChromeLaunchSpec<'a> {
     pub hardware_concurrency: Option<u32>,
     pub timezone: Option<&'a str>,
     pub country: Option<&'a str>,
+    /// When false (default), omit `--timezone`, `--lang`, `--accept-lang` so
+    /// the browser keeps host locale/timezone; this avoids YouTube's
+    /// `ump.spsrejectfailure` on fingerprint-chromium 148.
+    pub spoof_timezone_lang: bool,
     pub proxy_url: Option<&'a str>,
     pub user_data_dir: &'a Path,
     pub port: u16,
@@ -1172,6 +1185,39 @@ pub fn draw_chrome_seed_for_host() -> u32 {
     draw_chrome_seed_for_device_bucket(desired_host_device_memory_bucket())
 }
 
+/// Remove persisted Chromium language preferences when timezone/language
+/// spoofing is disabled, so the browser returns to the host locale.
+pub fn reset_chrome_profile_language_prefs(user_data_dir: &Path) -> Result<bool, String> {
+    let prefs = user_data_dir.join("Default").join("Preferences");
+    let bytes = match std::fs::read(&prefs) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let Some(root) = value.as_object_mut() else {
+        return Ok(false);
+    };
+    let Some(intl) = root.get_mut("intl").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for key in ["accept_languages", "selected_languages"] {
+        if intl.remove(key).is_some() {
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    if intl.is_empty() {
+        root.remove("intl");
+    }
+    let out = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+    crate::storage::atomic_write_0600(&prefs, &out).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// Use the real macOS version for a native macOS profile so User-Agent
 /// Client Hints stay consistent with the host; keep simulated OS defaults
 /// for other platforms.
@@ -1242,13 +1288,6 @@ pub fn build_chrome_launch_args(spec: ChromeLaunchSpec<'_>) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let lang = if proxy.is_some() {
-        chrome_lang_for_country(spec.country)
-    } else {
-        "en-US"
-    };
-    let base_lang = lang.split('-').next().unwrap_or(lang);
-
     let mut args = vec![
         "--use-mock-keychain".to_string(),
         "--password-store=basic".to_string(),
@@ -1269,14 +1308,21 @@ pub fn build_chrome_launch_args(spec: ChromeLaunchSpec<'_>) -> Vec<String> {
     // (e.g. "Apple M4 Pro" -> "Apple M4"); expose the real host GPU instead.
     args.push("--disable-spoofing=gpu".to_string());
 
-    if proxy.is_some() {
-        if let Some(tz) = spec.timezone.map(str::trim).filter(|s| !s.is_empty()) {
-            args.push(format!("--timezone={tz}"));
+    if spec.spoof_timezone_lang {
+        let lang = if proxy.is_some() {
+            chrome_lang_for_country(spec.country)
+        } else {
+            "en-US"
+        };
+        let base_lang = lang.split('-').next().unwrap_or(lang);
+        if proxy.is_some() {
+            if let Some(tz) = spec.timezone.map(str::trim).filter(|s| !s.is_empty()) {
+                args.push(format!("--timezone={tz}"));
+            }
         }
+        args.push(format!("--lang={lang}"));
+        args.push(format!("--accept-lang={lang},{base_lang}"));
     }
-
-    args.push(format!("--lang={lang}"));
-    args.push(format!("--accept-lang={lang},{base_lang}"));
 
     if let Some(proxy_url) = proxy {
         args.push(format!("--proxy-server={proxy_url}"));

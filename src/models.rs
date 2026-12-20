@@ -35,6 +35,9 @@ pub struct Profile {
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub headless: bool,
+    /// Spoof timezone/language from the proxy exit (off by default: keeps YouTube playback working on Chrome 148).
+    #[serde(default)]
+    pub spoof_timezone_lang: bool,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -54,6 +57,8 @@ pub struct ProfileListItem {
     pub os: String,
     pub proxy_url: Option<String>,
     pub headless: bool,
+    #[serde(default)]
+    pub spoof_timezone_lang: bool,
     pub running: bool,
     pub ws: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +92,7 @@ pub struct CreateProfileReq {
     pub os: Option<String>,
     pub proxy_url: Option<String>,
     pub headless: Option<bool>,
+    pub spoof_timezone_lang: Option<bool>,
     pub notes: Option<String>,
     pub start_urls: Option<Vec<String>>,
 }
@@ -100,6 +106,7 @@ pub struct PatchProfileReq {
     pub proxy_url: Option<String>,
     pub clear_proxy: Option<bool>,
     pub headless: Option<bool>,
+    pub spoof_timezone_lang: Option<bool>,
     pub notes: Option<String>,
     pub start_urls: Option<Vec<String>>,
 }

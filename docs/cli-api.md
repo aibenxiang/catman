@@ -13,9 +13,9 @@
 | `catman serve` | `[--port <PORT>]`（默认 `41080`） | 在前台启动守护进程，监听 `127.0.0.1:<port>` |
 | `catman status` | 无 | 查询 `/v1/health`，打印版本号与运行中配置数 |
 | `catman profile list` | `[--json]` | 列出全部配置（含 `engine`、`os`、`proxy`、运行状态、`ws`/`cdp`） |
-| `catman profile new` | `--name <NAME>` `[--engine camoucat\|chrome]` `[--chrome-seed <N>]` `[--os macos\|windows\|linux]` `[--proxy <URL>]` `[--headless]` `[--notes <TEXT>]` | 新建配置；`camoucat` 自动抽样 preset，`chrome` 自动抽取非零 `chrome_seed` |
+| `catman profile new` | `--name <NAME>` `[--engine camoucat\|chrome]` `[--chrome-seed <N>]` `[--os macos\|windows\|linux]` `[--proxy <URL>]` `[--headless]` `[--spoof-timezone-lang]` `[--notes <TEXT>]` | 新建配置；`camoucat` 自动抽样 preset，`chrome` 自动抽取非零 `chrome_seed`；`spoof_timezone_lang` 默认 `false` |
 | `catman profile show` | `<ID>` `[--json]` | 查看单个配置详情、存储状态与指纹摘要 |
-| `catman profile edit` | `<ID>` `[--name ...]` `[--engine ...]` `[--chrome-seed ...]` `[--os ...]` `[--proxy ...]` `[--clear-proxy]` `[--headless true\|false]` `[--notes ...]` `[--start-url <URL>]...` `[--clear-start-urls]` | 修改配置字段（运行中不可改 `engine` / `os` / `chrome_seed` / `proxy_url`）；`--clear-start-urls` 与 `--start-url` 互斥 |
+| `catman profile edit` | `<ID>` `[--name ...]` `[--engine ...]` `[--chrome-seed ...]` `[--os ...]` `[--proxy ...]` `[--clear-proxy]` `[--headless true\|false]` `[--spoof-timezone-lang true\|false]` `[--notes ...]` `[--start-url <URL>]...` `[--clear-start-urls]` | 修改配置字段（运行中不可改 `engine` / `os` / `chrome_seed` / `proxy_url` / `spoof_timezone_lang`）；`--clear-start-urls` 与 `--start-url` 互斥 |
 | `catman profile rm` | `<ID>` `[--force]` | 删除配置及其 `storage-state` / `chrome-profiles`；`--force` 先停后删 |
 | `catman profile redraw` | `<ID>` | 重抽指纹（`camoucat` 重抽 preset；`chrome` 重抽 `chrome_seed`），运行中拒绝 |
 | `catman profile state show` | `<ID>` | 输出已保存的 `storage_state` JSON |
@@ -48,9 +48,9 @@
 |---|---|---|---|
 | `GET /v1/health` | — | `200` `{"version":"0.1.0","profiles_running":0}` | — |
 | `GET /v1/profiles` | — | `200` `{"profiles":[...],"total":N,"warnings":[...]}` | `401` |
-| `POST /v1/profiles` | `{"name","engine?","chrome_seed?","os?","proxy_url?","headless?","notes?","start_urls?"}` | `201` `Profile` JSON | `400 INVALID_NAME / INVALID_ENGINE / INVALID_OS / INVALID_CHROME_SEED` |
+| `POST /v1/profiles` | `{"name","engine?","chrome_seed?","os?","proxy_url?","headless?","spoof_timezone_lang?","notes?","start_urls?"}` | `201` `Profile` JSON | `400 INVALID_NAME / INVALID_ENGINE / INVALID_OS / INVALID_CHROME_SEED` |
 | `GET /v1/profiles/{id}` | — | `200` `Profile` 展开 + `has_storage_state` + `storage_state_updated_at` | `400 INVALID_ID`, `404 NOT_FOUND` |
-| `PATCH /v1/profiles/{id}` | 部分更新字段 + `clear_proxy?: bool` | `200` 更新后的 `Profile` | `409 PROFILE_RUNNING`（运行中改 `engine`/`os`/`chrome_seed` 或改变 `proxy_url`） |
+| `PATCH /v1/profiles/{id}` | 部分更新字段 + `clear_proxy?: bool` | `200` 更新后的 `Profile` | `409 PROFILE_RUNNING`（运行中改 `engine`/`os`/`chrome_seed` 或改变 `proxy_url`/`spoof_timezone_lang`） |
 | `DELETE /v1/profiles/{id}` | — | `204 No Content`（连带清理 state 与 chrome 目录） | `409 PROFILE_RUNNING`, `404 NOT_FOUND` |
 | `GET /v1/profiles/{id}/fingerprint` | — | `200` Camoucat 返回 `{os,user_agent,platform,screen,webgl_renderer}`；Chrome 返回 `{engine,chrome_seed,note}` | `404 NOT_FOUND` |
 | `POST /v1/profiles/{id}/preset/redraw` | — | `200` 重抽后的指纹摘要 | `409 PROFILE_RUNNING`, `500 SIDECAR_FAILED` |

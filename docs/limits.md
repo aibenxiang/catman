@@ -46,6 +46,7 @@
 ### 2. Firefox 与 Chrome 引擎特性不对等
 - **`camoucat`（Firefox-only 特点）**：支持通过内置 preset 数据库按 OS 抽样桌面指纹（包括 WebGL 渲染器文本），但某些仅针对 Chromium 编写的检测项（如 `sannysoft` 的 `Chrome (New)`）会显示 `missing`；Cookie 持久化需要连接方通过 `storage_state` 写回。
 - **`chrome`（Chrome-only 特点）**：支持原生 `user-data-dir` 持久化、`sannysoft` 全绿与完整 UA-CH 品牌信息（`Chromium 148` + `Google Chrome 148`），但 `GET /v1/profiles/{id}/fingerprint` 仅返回 `chrome_seed` 与说明文本，不展开具体运行时浏览器内部字段。
+- **YouTube 与 Chrome 148 时区/语言模拟**：fingerprint-chromium 148 在使用非宿主时区/语言覆盖时，YouTube 约 45–50 秒会报 `ump.spsrejectfailure`（SABR/UMP 拒绝）；`spoof_timezone_lang` 默认 `false` 以避免此问题，开启后不保证 YouTube 持续播放。
 
 ### 3. 上游版本与签名限制
 - **Chromium 版本锁定 148**：`fingerprint-chromium` 的 150 版本未发布 macOS 构建，当前固定对接 `148.0.7778.215`。

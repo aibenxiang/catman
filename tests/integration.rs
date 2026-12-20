@@ -95,6 +95,7 @@ fn storage_crud_atomic_and_corrupted_skip() {
         preset: json!({"navigator": {"userAgent": "UA1", "platform": "MacIntel"}, "screen": {"width": 1440, "height": 900}, "webgl": {"unmaskedRenderer": "Apple M1"}}),
         proxy_url: None,
         headless: false,
+        spoof_timezone_lang: false,
         notes: "note1".into(),
         start_urls: vec!["https://example.com".into()],
         created_at: now,
@@ -875,6 +876,27 @@ async fn storage_state_lifecycle_and_cleanup() {
 }
 
 #[test]
+fn reset_chrome_language_prefs_clears_only_intl_language_keys() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let default_dir = dir.join("Default");
+    std::fs::create_dir_all(&default_dir).unwrap();
+    let prefs = default_dir.join("Preferences");
+    std::fs::write(
+        &prefs,
+        r#"{"intl":{"accept_languages":"en-US,en","selected_languages":"en-US,en"},"profile":{"name":"keep"}}"#,
+    )
+    .unwrap();
+    assert!(catman::sidecar::reset_chrome_profile_language_prefs(dir).unwrap());
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+    assert!(after.get("intl").is_none());
+    assert_eq!(after["profile"]["name"], "keep");
+    assert!(!catman::sidecar::reset_chrome_profile_language_prefs(dir).unwrap());
+    assert!(!catman::sidecar::reset_chrome_profile_language_prefs(&dir.join("missing")).unwrap());
+}
+
+#[test]
 fn chrome_launch_args_and_bin_resolution() {
     let dir = PathBuf::from("/tmp/chrome-profiles/p1");
     let no_urls: Vec<String> = Vec::new();
@@ -888,6 +910,7 @@ fn chrome_launch_args_and_bin_resolution() {
         hardware_concurrency: Some(14),
         timezone: Some("America/Los_Angeles"),
         country: Some("US"),
+        spoof_timezone_lang: true,
         proxy_url: Some("socks5://203.0.113.10:1080"),
         user_data_dir: &dir,
         port: 9333,
@@ -918,6 +941,27 @@ fn chrome_launch_args_and_bin_resolution() {
         ]
     );
 
+    // Default (spoof_timezone_lang=false): keep host timezone/locale
+    let default_args = build_chrome_launch_args(ChromeLaunchSpec {
+        chrome_seed: 2023,
+        os: "macos",
+        platform_version: "27.3.0",
+        hardware_concurrency: Some(14),
+        timezone: Some("America/Los_Angeles"),
+        country: Some("US"),
+        spoof_timezone_lang: false,
+        proxy_url: Some("socks5://203.0.113.10:1080"),
+        user_data_dir: &dir,
+        port: 9333,
+        headless: false,
+        urls: &no_urls,
+    });
+    assert!(!default_args.iter().any(|a| a.starts_with("--timezone=")));
+    assert!(!default_args.iter().any(|a| a.starts_with("--lang=")));
+    assert!(!default_args.iter().any(|a| a.starts_with("--accept-lang=")));
+    assert!(default_args.contains(&"--fingerprint=2023".to_string()));
+    assert!(default_args.contains(&"--proxy-server=socks5://203.0.113.10:1080".to_string()));
+
     // Windows with JP proxy & explicit URL
     let win_args = build_chrome_launch_args(ChromeLaunchSpec {
         chrome_seed: 42,
@@ -926,6 +970,7 @@ fn chrome_launch_args_and_bin_resolution() {
         hardware_concurrency: Some(14),
         timezone: Some("Asia/Tokyo"),
         country: Some("JP"),
+        spoof_timezone_lang: true,
         proxy_url: Some("http://127.0.0.1:8080"),
         user_data_dir: &dir,
         port: 9444,
@@ -950,6 +995,7 @@ fn chrome_launch_args_and_bin_resolution() {
         hardware_concurrency: None,
         timezone: Some("Europe/Berlin"),
         country: Some("DE"),
+        spoof_timezone_lang: true,
         proxy_url: None,
         user_data_dir: &dir,
         port: 9555,
@@ -1024,6 +1070,7 @@ fn chrome_launch_args_and_bin_resolution() {
     let legacy: Profile = serde_json::from_value(legacy_json).unwrap();
     assert_eq!(legacy.engine, "camoucat");
     assert!(legacy.chrome_seed.is_none());
+    assert!(!legacy.spoof_timezone_lang);
 
     // Chrome binary resolution order: env -> exe/../engines -> exe/../../engines -> $HOME/.local/share/catman/engines
     let tmp = TempDir::new().unwrap();
@@ -1109,8 +1156,26 @@ async fn chrome_profile_crud_redraw_and_patch_engine() {
     let seed1 = created.chrome_seed.expect("chrome_seed must be present");
     assert!(seed1 > 0);
     assert_eq!(seed1 % 3, catman::sidecar::desired_host_device_memory_bucket() as u32);
+    assert!(!created.spoof_timezone_lang, "YouTube-safe default must be off");
 
-    // 2. Reject invalid seed=0 and invalid engine
+    // 2. Toggle per-profile timezone/language spoofing and verify persistence
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/v1/profiles/{}", created.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(json!({ "spoof_timezone_lang": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let patched: Profile = body_json(resp).await;
+    assert!(patched.spoof_timezone_lang);
+
+    // 3. Reject invalid seed=0 and invalid engine
     let resp = app
         .clone()
         .oneshot(
@@ -1601,6 +1666,7 @@ fn sample_profile(id: &str, engine: &str) -> Profile {
         }),
         proxy_url: None,
         headless: true,
+        spoof_timezone_lang: false,
         notes: String::new(),
         start_urls: vec!["https://example.com/".to_string()],
         created_at: now,

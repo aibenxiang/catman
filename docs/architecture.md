@@ -98,9 +98,9 @@
 | `--fingerprint-brand-version=<ver>` | `148.0.7778.215` | 与锁定的 Chromium 二进制版本一致 |
 | `--fingerprint-hardware-concurrency=<n>` | 宿主逻辑 CPU 核数（如 `14`） | 覆盖 seed 随机值，避免不真实核数 |
 | `--disable-spoofing=gpu` | 固定开启（Chrome 144+） | 保留真实 GPU 字符串（如 `Apple M4 Pro`），避免种子把 GPU 名称改写 |
-| `--timezone=<tz>` | 代理出口 `timezone` | 仅在配置代理且 `proxy-check` 返回时区时传入 |
-| `--lang=<lang>` | 出口国家映射（无代理固定 `en-US`） | `US→en-US`, `GB→en-GB`, `CA→en-CA`, `AU→en-AU`, `JP→ja-JP`, `KR→ko-KR`, `SG→en-US`, `DE→de-DE`, `FR→fr-FR`, `CN→zh-CN`, `TW→zh-TW`, `HK→zh-HK` |
-| `--accept-lang=<lang>,<base>` | 如 `en-US,en` | 与 `--lang` 联动 |
+| `--timezone=<tz>` | 代理出口 `timezone` | 仅 `spoof_timezone_lang=true`、配置代理且 `proxy-check` 返回时区时传入 |
+| `--lang=<lang>` | 出口国家映射（无代理固定 `en-US`） | 仅 `spoof_timezone_lang=true` 时传入；映射 `US→en-US`, `GB→en-GB`, `CA→en-CA`, `AU→en-AU`, `JP→ja-JP`, `KR→ko-KR`, `SG→en-US`, `DE→de-DE`, `FR→fr-FR`, `CN→zh-CN`, `TW→zh-TW`, `HK→zh-HK` |
+| `--accept-lang=<lang>,<base>` | 如 `en-US,en` | 仅 `spoof_timezone_lang=true` 时与 `--lang` 联动传入 |
 | `--proxy-server=<proxy_url>` | 代理地址 | 仅在配置代理时传入 |
 | `--user-data-dir=<dir>` | `<data_dir>/chrome-profiles/<id>` | 每个 Chrome profile 独立持久化目录 |
 | `--remote-debugging-port=<port>` | daemon 分配空闲端口 | 暴露 CDP：`http://127.0.0.1:<port>` |
@@ -109,6 +109,8 @@
 | 末尾位置参数 | 校验后的 `http/https` URL 列表或 `about:blank` | 来自 `POST /launch` 的可选 `url`（覆盖）或 profile 的 `start_urls` |
 
 > `navigator.deviceMemory` 在 Chrome 148 中由 `--fingerprint` 种子决定（`{8,16,32}[seed % 3]`，无独立覆盖参数）；新建 Chrome profile 与 `redraw` 会自动按宿主内存档位选种，手动指定 `chrome_seed` 时由调用方保持一致。
+
+> `spoof_timezone_lang` 默认 `false`：不传 `--timezone`/`--lang`/`--accept-lang`，并会清理 `Default/Preferences` 里上次 `--lang` 留下的 `intl.accept_languages` / `selected_languages`。开启后按代理出口模拟时区/语言；实测 fingerprint-chromium 148 在 YouTube 上约 45–50 秒会报 `ump.spsrejectfailure`，因此默认关闭以保 YouTube 播放。
 
 4. 以 `process_group(0)` 启动进程，使用 `.no_proxy()` 客户端每 50ms 轮询 `GET http://127.0.0.1:<port>/json/version`（默认超时 30s）。
 5. 末尾 URL 列表来自 `POST /launch` 的显式单个 `url`（覆盖），否则按 profile 的 `start_urls` 顺序传入；为空才回落 `about:blank`。Camoucat 原始 WebSocket 不自动导航，`catman_session.py` 在新 context 上按 `start_urls` 打开页面。

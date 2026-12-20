@@ -49,6 +49,7 @@
     btnCheckProxy: document.getElementById("btn-check-proxy"),
     proxyCheckResult: document.getElementById("proxy-check-result"),
     fieldHeadless: document.getElementById("field-headless"),
+    fieldSpoofTimezoneLang: document.getElementById("field-spoof-timezone-lang"),
     fieldNotes: document.getElementById("field-notes"),
     fieldStartUrls: document.getElementById("field-start-urls"),
     modalFormError: document.getElementById("modal-form-error"),
@@ -485,6 +486,7 @@
     addKvRow(baseGrid, "engine", p.engine || "camoucat", true);
     if ((p.engine || "camoucat") === "chrome") {
       addKvRow(baseGrid, "chrome_seed", p.chrome_seed != null ? String(p.chrome_seed) : "—", true);
+      addKvRow(baseGrid, "spoof_timezone_lang", p.spoof_timezone_lang ? "true" : "false", true);
     }
     addKvRow(baseGrid, "proxy_url", p.proxy_url || "—", true);
     addKvRow(baseGrid, "headless", p.headless ? "true" : "false", true);
@@ -715,6 +717,7 @@
     els.fieldOs.value = "macos";
     els.fieldProxy.value = "";
     els.fieldHeadless.checked = false;
+    els.fieldSpoofTimezoneLang.checked = false;
     els.fieldNotes.value = "";
     els.fieldStartUrls.value = "";
     resetModalFeedback();
@@ -734,6 +737,7 @@
       els.fieldOs.value = profile.os || "macos";
       els.fieldProxy.value = profile.proxy_url || "";
       els.fieldHeadless.checked = Boolean(profile.headless);
+      els.fieldSpoofTimezoneLang.checked = Boolean(profile.spoof_timezone_lang);
       els.fieldNotes.value = profile.notes || "";
       els.fieldStartUrls.value = Array.isArray(profile.start_urls)
         ? profile.start_urls.join("\n")
@@ -801,6 +805,7 @@
     const os = els.fieldOs.value;
     const proxyUrl = els.fieldProxy.value.trim();
     const headless = els.fieldHeadless.checked;
+    const spoofTimezoneLang = els.fieldSpoofTimezoneLang.checked;
     const notes = els.fieldNotes.value;
     const startUrls = els.fieldStartUrls.value
       .split(/\r?\n/)
@@ -818,6 +823,7 @@
           engine,
           os,
           headless,
+          spoof_timezone_lang: spoofTimezoneLang,
           notes,
           start_urls: startUrls,
         };
@@ -834,6 +840,7 @@
           os,
           proxy_url: proxyUrl || null,
           headless,
+          spoof_timezone_lang: spoofTimezoneLang,
           notes,
           start_urls: startUrls,
         };

@@ -102,6 +102,9 @@ pub struct NewProfileArgs {
     pub proxy: Option<String>,
     #[arg(long)]
     pub headless: bool,
+    /// Spoof proxy timezone/language (default off; false keeps YouTube playback working on Chrome 148)
+    #[arg(long)]
+    pub spoof_timezone_lang: bool,
     #[arg(long)]
     pub notes: Option<String>,
 }
@@ -123,6 +126,8 @@ pub struct EditProfileArgs {
     pub clear_proxy: bool,
     #[arg(long)]
     pub headless: Option<bool>,
+    #[arg(long)]
+    pub spoof_timezone_lang: Option<bool>,
     #[arg(long)]
     pub notes: Option<String>,
     #[arg(long = "start-url")]
@@ -416,6 +421,10 @@ async fn dispatch_profile(action: ProfileCommands) -> Result<(), String> {
             if args.headless {
                 body.insert("headless".into(), Value::Bool(true));
             }
+            body.insert(
+                "spoof_timezone_lang".into(),
+                Value::Bool(args.spoof_timezone_lang),
+            );
             if let Some(notes) = args.notes {
                 body.insert("notes".into(), Value::String(notes));
             }
@@ -458,6 +467,7 @@ async fn dispatch_profile(action: ProfileCommands) -> Result<(), String> {
                     profile.proxy_url.as_deref().unwrap_or("-")
                 );
                 println!("headless: {}", profile.headless);
+                println!("spoof_timezone_lang: {}", profile.spoof_timezone_lang);
                 println!("notes: {}", profile.notes);
                 println!("start_urls: {:?}", profile.start_urls);
                 println!("has_storage_state: {}", detail.has_storage_state);
@@ -503,6 +513,9 @@ async fn dispatch_profile(action: ProfileCommands) -> Result<(), String> {
             }
             if let Some(headless) = args.headless {
                 body.insert("headless".into(), Value::Bool(headless));
+            }
+            if let Some(spoof) = args.spoof_timezone_lang {
+                body.insert("spoof_timezone_lang".into(), Value::Bool(spoof));
             }
             if let Some(notes) = args.notes {
                 body.insert("notes".into(), Value::String(notes));

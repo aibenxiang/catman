@@ -190,6 +190,7 @@ async fn list_profiles(State(state): State<AppState>) -> Result<Json<ProfileList
             os: p.os,
             proxy_url: p.proxy_url,
             headless: p.headless,
+            spoof_timezone_lang: p.spoof_timezone_lang,
             running: proc_info.is_some(),
             ws: proc_info.as_ref().and_then(|r| r.ws.clone()),
             cdp: proc_info.as_ref().and_then(|r| r.cdp.clone()),
@@ -268,6 +269,7 @@ async fn create_profile(
         preset,
         proxy_url,
         headless: req.headless.unwrap_or(false),
+        spoof_timezone_lang: req.spoof_timezone_lang.unwrap_or(false),
         notes: req.notes.unwrap_or_default(),
         start_urls: req.start_urls.unwrap_or_default(),
         created_at: now,
@@ -364,13 +366,17 @@ async fn patch_profile(
         .as_ref()
         .map(|new_proxy| new_proxy != &profile.proxy_url)
         .unwrap_or(false);
+    let spoof_changed = req
+        .spoof_timezone_lang
+        .map(|v| v != profile.spoof_timezone_lang)
+        .unwrap_or(false);
 
-    if (engine_changed || os_changed || seed_changed || proxy_changed)
+    if (engine_changed || os_changed || seed_changed || proxy_changed || spoof_changed)
         && state.runtime.is_running(&id).await
     {
         return Err(ApiError::conflict(
             "PROFILE_RUNNING",
-            "cannot change engine, os, chrome_seed, or proxy_url while profile is running",
+            "cannot change engine, os, chrome_seed, proxy_url, or spoof_timezone_lang while profile is running",
         ));
     }
 
@@ -405,6 +411,9 @@ async fn patch_profile(
 
     if let Some(headless) = req.headless {
         profile.headless = headless;
+    }
+    if let Some(spoof) = req.spoof_timezone_lang {
+        profile.spoof_timezone_lang = spoof;
     }
     if let Some(notes) = req.notes {
         profile.notes = notes;
