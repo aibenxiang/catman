@@ -20,8 +20,9 @@ pub enum SidecarTarget {
 /// Resolve the data directory (`CATMAN_DATA_DIR` or `dirs::data_dir()/catman`).
 pub fn data_dir() -> PathBuf {
     if let Ok(val) = std::env::var("CATMAN_DATA_DIR") {
-        if !val.trim().is_empty() {
-            return PathBuf::from(val);
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
     }
     let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -31,8 +32,9 @@ pub fn data_dir() -> PathBuf {
 /// Resolve the bearer token file path (`CATMAN_TOKEN_FILE` or `~/.config/catman/token`).
 pub fn token_file() -> PathBuf {
     if let Ok(val) = std::env::var("CATMAN_TOKEN_FILE") {
-        if !val.trim().is_empty() {
-            return PathBuf::from(val);
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
     }
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -53,21 +55,26 @@ pub fn catman_url() -> String {
 /// Resolve how to invoke the sidecar (`CATMAN_SIDECAR_BIN` or `<python> <script>`).
 pub fn sidecar_target() -> SidecarTarget {
     if let Ok(bin) = std::env::var("CATMAN_SIDECAR_BIN") {
-        if !bin.trim().is_empty() {
-            return SidecarTarget::Binary(PathBuf::from(bin));
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            return SidecarTarget::Binary(PathBuf::from(trimmed));
         }
     }
 
     let python = std::env::var("CATMAN_PYTHON")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
+        .and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        })
         .unwrap_or_else(|| PathBuf::from(DEFAULT_PYTHON));
 
     let script = std::env::var("CATMAN_SIDECAR")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
+        .and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        })
         .unwrap_or_else(default_sidecar_script);
 
     SidecarTarget::Python { python, script }
@@ -97,7 +104,10 @@ fn default_sidecar_script() -> PathBuf {
 pub fn resolve_chrome_bin() -> Result<PathBuf, Vec<PathBuf>> {
     let env_bin = std::env::var("CATMAN_CHROME_BIN")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        })
         .map(PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()

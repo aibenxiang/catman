@@ -35,7 +35,11 @@ respective license terms.
    - License: MIT License / Apache License 2.0 (dual-licensed)
    - Role: Desktop GUI shell framework (`gui/`).
 
-6. Rust Crate Dependencies
-   - Refer to `Cargo.toml`, `Cargo.lock`, `gui/src-tauri/Cargo.toml`, and
-     `gui/src-tauri/Cargo.lock` for the full list of Rust dependencies and
-     their respective open-source licenses.
+6. Rust and other transitive dependencies
+   - The `Cargo.lock` files identify pinned versions and checksums, not
+     license texts. Generate a third-party license notice from the resolved
+     crates and their upstream license files before distributing binaries.
+     The MIT declaration in the root `Cargo.toml` applies only to `catman`.
+   - Python-side direct and transitive versions used for the Camoucat of this
+     release are recorded in `requirements.lock`; verify their respective
+     upstream licenses when distributing an environment or bundled app.

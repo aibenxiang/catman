@@ -1,16 +1,33 @@
 #!/usr/bin/env python3
-"""catman 图标阶段 2：从 candidate_A 构图（白 squircle + 圆形徽标）生成 iconset / icns / ico 与 Tauri 图标。
+"""catman 图标阶段 2：从构图源图或已提交 master 生成 iconset / icns / ico 与 Tauri 图标。
 
-用法: python3 scripts/build_app_icon.py [--source icon/concepts/candidate_A.png] [--install-only]
+用法:
+  python3 scripts/build_app_icon.py                         # 复用 icon/final/master_1024.png，仅重出各尺寸
+  python3 scripts/build_app_icon.py --source <source.png>   # 从新源图重建 master（需 Pillow + NumPy）
+  python3 scripts/build_app_icon.py --install-only          # 强制要求已存在 master 才复用
 输出: icon/final/master_1024.png, icon/final/icon.iconset/*, icon/final/catman.icns,
       gui/src-tauri/icons/*（替换）
+依赖: Pillow；仅从 --source 重建 master 时需要 NumPy；macOS 自带 iconutil。
 """
-import argparse, os, shutil, subprocess, sys
-from PIL import Image, ImageDraw, ImageOps
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+try:
+    from PIL import Image, ImageDraw, ImageOps
+except ImportError as exc:  # pragma: no cover - depends on optional tooling environment
+    print(
+        "missing Pillow: install with `python3 -m pip install Pillow numpy`",
+        file=sys.stderr,
+    )
+    raise SystemExit(2) from exc
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "icon/concepts/candidate_A.png")
 OUT = os.path.join(ROOT, "icon/final")
+MASTER = os.path.join(OUT, "master_1024.png")
 TAURI_ICONS = os.path.join(ROOT, "gui/src-tauri/icons")
 BG = (255, 255, 255, 255)
 
@@ -56,15 +73,35 @@ def build_master(src):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", default=SRC)
-    ap.add_argument("--install-only", action="store_true")
+    ap.add_argument(
+        "--source",
+        default=None,
+        help="原构图 PNG；未提供时复用已提交的 icon/final/master_1024.png",
+    )
+    ap.add_argument(
+        "--install-only",
+        action="store_true",
+        help="只复用已存在的 master_1024.png，强制不重新读取源图",
+    )
     a = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
-    if a.install_only and os.path.exists(os.path.join(OUT, "master_1024.png")):
-        master = Image.open(os.path.join(OUT, "master_1024.png")).convert("RGBA")
+    if a.install_only:
+        if not os.path.exists(MASTER):
+            ap.error(f"--install-only requires existing {MASTER}")
+        master = Image.open(MASTER).convert("RGBA")
+    elif a.source is None and os.path.exists(MASTER):
+        master = Image.open(MASTER).convert("RGBA")
     else:
-        master = build_master(a.source)
-        master.save(os.path.join(OUT, "master_1024.png"))
+        source = a.source or SRC
+        if not os.path.exists(source):
+            ap.error(
+                f"source image not found: {source}; provide --source <png> or keep {MASTER}"
+            )
+        try:
+            master = build_master(source)
+        except ImportError as exc:
+            ap.error(f"rebuilding from --source requires NumPy: {exc}")
+        master.save(MASTER)
 
     iconset = os.path.join(OUT, "icon.iconset")
     shutil.rmtree(iconset, ignore_errors=True)

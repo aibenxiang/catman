@@ -71,7 +71,9 @@ $CATMAN_PYTHON scripts/detector_check.py <profile_id> --compare --out-dir report
 
 - `--compare` 会连跑两轮（轮间自动 `stop_on_exit=True` 重启浏览器），比对 10 项关键字段：
   `ua`, `screen`, `tz`, `lang`, `languages`, `webglVendor`, `webglRenderer`, `canvasHash`, `audioHash`, `ip`
-- 全部一致时返回 `exit 0` 且报告标记 `stable: true`；任意字段跨重启漂移则返回 `exit 2` 并列出 `changed_fields`。
+- 两轮数据完整且全部一致时返回 `exit 0` 且报告标记 `stable: true`；数据完整但任意字段跨重启漂移则返回 `exit 2` 并列出 `changed_fields`。
+- 若必需字段缺失/为空、采样报错或任一检测站失败，则判为 `inconclusive`（`stable: false`）并以 `exit 3` 退出；`integrity` 与 `unavailable_fields` 会列出缺口，不能用空结果的“一致”当作稳定证据。
+- 报告文件以 `0600` 写入；`proxy_url` 中的 userinfo 会替换为 `***@host`。报告可能包含出口 IP 等诊断数据，仍按私有材料保管。
 
 ---
 

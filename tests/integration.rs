@@ -1,23 +1,26 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use chrono::Utc;
+use clap::Parser;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+use catman::cli::{Cli, Commands, ProfileCommands};
 use catman::config::{self, SidecarTarget};
 use catman::models::{
-    ChromeFingerprintSummary, FingerprintSummary, HealthResp, LaunchResp, Profile, ProfileListResp,
-    ProfileResponse, ProxyCheckResp, StatusResp, StopResp,
+    ChromeFingerprintSummary, FingerprintSummary, HealthResp, LaunchReq, LaunchResp, Profile,
+    ProfileListResp, ProfileResponse, ProxyCheckResp, RunMarker, StatusResp, StopResp,
 };
 use catman::server::{build_router, AppState};
 use catman::sidecar::{
-    build_chrome_launch_args, chrome_lang_for_country, ChromeLaunchSpec,
+    build_chrome_launch_args, chrome_lang_for_country, draw_preset_with_timeout, ChromeLaunchSpec,
 };
 use catman::storage;
 
@@ -874,6 +877,8 @@ async fn storage_state_lifecycle_and_cleanup() {
 #[test]
 fn chrome_launch_args_and_bin_resolution() {
     let dir = PathBuf::from("/tmp/chrome-profiles/p1");
+    let no_urls: Vec<String> = Vec::new();
+    let example_urls = vec!["https://example.com/".to_string()];
 
     // macOS with US proxy & default about:blank
     let mac_args = build_chrome_launch_args(ChromeLaunchSpec {
@@ -885,7 +890,7 @@ fn chrome_launch_args_and_bin_resolution() {
         user_data_dir: &dir,
         port: 9333,
         headless: false,
-        url: None,
+        urls: &no_urls,
     });
     assert_eq!(
         mac_args,
@@ -918,7 +923,7 @@ fn chrome_launch_args_and_bin_resolution() {
         user_data_dir: &dir,
         port: 9444,
         headless: false,
-        url: Some("https://example.com/"),
+        urls: &example_urls,
     });
     assert!(win_args.contains(&"--fingerprint-platform=windows".to_string()));
     assert!(win_args.contains(&"--fingerprint-platform-version=10.0.0".to_string()));
@@ -937,7 +942,7 @@ fn chrome_launch_args_and_bin_resolution() {
         user_data_dir: &dir,
         port: 9555,
         headless: false,
-        url: None,
+        urls: &no_urls,
     });
     assert!(linux_args.contains(&"--fingerprint-platform=linux".to_string()));
     assert!(linux_args.contains(&"--fingerprint-platform-version=6.8.0".to_string()));
@@ -1522,5 +1527,463 @@ PY
         let st = state.runtime.status(&prof.id).await;
         assert!(!st.running);
         assert!(st.cdp.is_none());
+    }
+}
+
+fn auth_request(method: Method, uri: impl Into<String>, token: &str, body: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri.into())
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    builder
+        .body(body.map(|value| Body::from(value.to_string())).unwrap_or_else(Body::empty))
+        .unwrap()
+}
+
+fn sample_profile(id: &str, engine: &str) -> Profile {
+    let now = Utc::now();
+    Profile {
+        id: id.to_string(),
+        name: "race-test".to_string(),
+        engine: engine.to_string(),
+        chrome_seed: (engine == "chrome").then_some(1234),
+        os: "macos".to_string(),
+        preset: json!({
+            "navigator": {"userAgent": "UA", "platform": "MacIntel"},
+            "screen": {"width": 1440, "height": 900},
+            "webgl": {"unmaskedRenderer": "Apple"}
+        }),
+        proxy_url: None,
+        headless: true,
+        notes: String::new(),
+        start_urls: vec!["https://example.com/".to_string()],
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn write_slow_sidecar(dir: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+    let script = dir.path().join("slow_sidecar.sh");
+    let started = dir.path().join("started");
+    let release = dir.path().join("release");
+    let content = r#"#!/bin/sh
+set -eu
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  draw-preset)
+    echo '{"navigator":{"userAgent":"UA","platform":"MacIntel"},"screen":{"width":1440,"height":900},"webgl":{"unmaskedRenderer":"Apple"}}'
+    ;;
+  serve)
+    echo $$ > "__STARTED__"
+    while [ ! -f "__RELEASE__" ]; do sleep 0.02; done
+    trap 'exit 0' TERM INT
+    echo 'READY {"ws":"ws://127.0.0.1:1/camoucat"}'
+    while true; do sleep 1; done
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#
+    .replace("__STARTED__", &started.display().to_string())
+    .replace("__RELEASE__", &release.display().to_string());
+    fs::write(&script, content).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    (script, started, release)
+}
+
+async fn wait_for_file(path: &Path) {
+    for _ in 0..200 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
+#[tokio::test]
+async fn state_revision_rejects_stale_writeback_after_clear() {
+    let tmp = TempDir::new().unwrap();
+    let (state, token) = make_state(&tmp, fake_sidecar_path());
+    let app = build_router(state.clone());
+    let profile = sample_profile("state-race", "camoucat");
+    storage::save_profile(&state.data_dir, &profile).unwrap();
+
+    let state_uri = format!("/v1/profiles/{}/storage-state", profile.id);
+    let resp = app
+        .clone()
+        .oneshot(auth_request(Method::GET, &state_uri, &token, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let etag0 = resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let body = json!({"cookies": [{"name": "exp", "value": "v1"}]}).to_string();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&state_uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, &etag0)
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let resp = app
+        .clone()
+        .oneshot(auth_request(Method::GET, &state_uri, &token, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag1 = resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(etag0, etag1);
+
+    let resp = app
+        .clone()
+        .oneshot(auth_request(Method::DELETE, &state_uri, &token, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Old session tries to write back after clear: must not resurrect the snapshot.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&state_uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, &etag1)
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+    let stale: Value = body_json(resp).await;
+    assert_eq!(stale["error"]["code"], "STORAGE_STATE_STALE");
+    assert!(!storage::state_path(&state.data_dir, &profile.id).unwrap().exists());
+
+    // Re-open obtains the new ETag and can save normally.
+    let resp = app
+        .clone()
+        .oneshot(auth_request(Method::GET, &state_uri, &token, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let etag2 = resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(etag1, etag2);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&state_uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, &etag2)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+#[test]
+fn storage_delete_failure_keeps_profile_retryable() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let profile = sample_profile("delete-retry", "chrome");
+    storage::save_profile(&data_dir, &profile).unwrap();
+    storage::write_storage_state(&data_dir, &profile.id, br#"{"cookies":[]}"#).unwrap();
+    let chrome_dir = storage::chrome_profile_dir(&data_dir, &profile.id).unwrap();
+    fs::create_dir_all(&chrome_dir).unwrap();
+    fs::write(chrome_dir.join("Cookies"), b"dummy").unwrap();
+    let chrome_root = storage::chrome_profiles_dir(&data_dir);
+    fs::set_permissions(&chrome_root, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let failed = storage::delete_profile(&data_dir, &profile.id);
+    fs::set_permissions(&chrome_root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(failed.is_err());
+    assert!(storage::profile_path(&data_dir, &profile.id).unwrap().exists());
+    assert!(chrome_dir.exists());
+    assert!(storage::delete_profile(&data_dir, &profile.id).unwrap());
+    assert!(!storage::profile_path(&data_dir, &profile.id).unwrap().exists());
+    assert!(!storage::state_path(&data_dir, &profile.id).unwrap().exists());
+    assert!(!chrome_dir.exists());
+}
+
+#[test]
+fn marker_cleanup_requires_matching_generation() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let marker2 = RunMarker {
+        id: "marker-id".into(),
+        engine: "chrome".into(),
+        pid: 222,
+        port: 2,
+        ws: None,
+        cdp: Some("http://127.0.0.1:2".into()),
+        started_at: Utc::now(),
+        generation: 2,
+    };
+    storage::write_run_marker(&data_dir, &marker2).unwrap();
+    storage::remove_run_marker_if_matches(&data_dir, "marker-id", 111, 1);
+    let path = storage::run_marker_path(&data_dir, "marker-id").unwrap();
+    let loaded: RunMarker = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(loaded.generation, 2);
+    assert_eq!(loaded.pid, 222);
+    storage::remove_run_marker_if_matches(&data_dir, "marker-id", 222, 2);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn draw_preset_timeout_kills_and_reaps_child() {
+    let tmp = TempDir::new().unwrap();
+    let pid_file = tmp.path().join("draw.pid");
+    let script = tmp.path().join("draw_hang.sh");
+    let content = r#"#!/bin/sh
+echo $$ > "__PID__"
+exec sleep 30
+"#
+    .replace("__PID__", &pid_file.display().to_string());
+    fs::write(&script, content).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let target = SidecarTarget::Binary(script);
+    let err = draw_preset_with_timeout(&target, "macos", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "SIDECAR_FAILED");
+    assert!(err.message.contains("timed out"));
+    let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    let mut exited = false;
+    for _ in 0..40 {
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if !alive {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(exited, "draw-preset child {pid} survived timeout");
+}
+
+#[test]
+fn cli_clear_start_urls_flag_parses_and_conflicts() {
+    let cli = Cli::try_parse_from(["catman", "profile", "edit", "id1", "--clear-start-urls"])
+        .expect("clear flag should parse");
+    match cli.command {
+        Commands::Profile {
+            action: ProfileCommands::Edit(args),
+        } => {
+            assert!(args.clear_start_urls);
+            assert!(args.start_urls.is_empty());
+        }
+        _ => panic!("unexpected CLI command"),
+    }
+    assert!(Cli::try_parse_from([
+        "catman",
+        "profile",
+        "edit",
+        "id1",
+        "--clear-start-urls",
+        "--start-url",
+        "https://example.com",
+    ])
+    .is_err());
+}
+
+#[tokio::test]
+async fn lifecycle_lock_blocks_delete_during_launch_and_proxy_patch_when_running() {
+    let tmp = TempDir::new().unwrap();
+    let (script, started, release) = write_slow_sidecar(&tmp);
+    let (state, token) = make_state(&tmp, script);
+    let app = build_router(state.clone());
+    let profile = sample_profile("race-profile", "camoucat");
+    storage::save_profile(&state.data_dir, &profile).unwrap();
+    let launch_uri = format!("/v1/profiles/{}/launch", profile.id);
+    let profile_uri = format!("/v1/profiles/{}", profile.id);
+
+    let launch_task = tokio::spawn({
+        let app = app.clone();
+        let token = token.clone();
+        let launch_uri = launch_uri.clone();
+        async move {
+            app.oneshot(auth_request(Method::POST, launch_uri, &token, Some("{}")))
+                .await
+                .unwrap()
+        }
+    });
+    wait_for_file(&started).await;
+
+    let delete_while_starting = tokio::time::timeout(
+        Duration::from_millis(150),
+        app.clone()
+            .oneshot(auth_request(Method::DELETE, &profile_uri, &token, None)),
+    )
+    .await;
+    assert!(delete_while_starting.is_err(), "delete must wait for lifecycle lock");
+    assert!(storage::load_profile(&state.data_dir, &profile.id).is_ok());
+
+    fs::write(&release, "go").unwrap();
+    let launched = tokio::time::timeout(Duration::from_secs(5), launch_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(launched.status(), StatusCode::OK);
+
+    let patch_body = json!({"proxy_url": "socks5://127.0.0.1:9"}).to_string();
+    let resp = app
+        .clone()
+        .oneshot(auth_request(
+            Method::PATCH,
+            &profile_uri,
+            &token,
+            Some(&patch_body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let err: Value = body_json(resp).await;
+    assert_eq!(err["error"]["code"], "PROFILE_RUNNING");
+
+    let resp = app
+        .clone()
+        .oneshot(auth_request(Method::DELETE, &profile_uri, &token, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    let resp = app
+        .clone()
+        .oneshot(auth_request(
+            Method::POST,
+            format!("/v1/profiles/{}/stop", profile.id),
+            &token,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stop: StopResp = body_json(resp).await;
+    assert!(stop.stopped);
+    let log_path = storage::log_file_path(&state.data_dir, &profile.id).unwrap();
+    let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[tokio::test]
+async fn proxy_check_timeout_kills_whole_process_group() {
+    let tmp = TempDir::new().unwrap();
+    let parent_file = tmp.path().join("proxy_parent.pid");
+    let child_file = tmp.path().join("proxy_child.pid");
+    let script = tmp.path().join("proxy_hang.sh");
+    let content = r#"#!/bin/sh
+echo $$ > "__PARENT__"
+sleep 30 &
+echo $! > "__CHILD__"
+wait
+"#
+    .replace("__PARENT__", &parent_file.display().to_string())
+    .replace("__CHILD__", &child_file.display().to_string());
+    fs::write(&script, content).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let target = SidecarTarget::Binary(script);
+    let resp = catman::sidecar::check_proxy(&target, "socks5://127.0.0.1:9", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.error.as_deref(), Some("proxy check timed out"));
+    let parent_pid: i32 = fs::read_to_string(&parent_file).unwrap().trim().parse().unwrap();
+    let child_pid: i32 = fs::read_to_string(&child_file).unwrap().trim().parse().unwrap();
+    for pid in [parent_pid, child_pid] {
+        let mut exited = false;
+        for _ in 0..40 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(exited, "proxy-check process {pid} survived timeout");
+    }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_inflight_launch_then_stops_it() {
+    let tmp = TempDir::new().unwrap();
+    let (script, started, release) = write_slow_sidecar(&tmp);
+    let (state, _token) = make_state(&tmp, script);
+    let profile = sample_profile("shutdown-race", "camoucat");
+    storage::save_profile(&state.data_dir, &profile).unwrap();
+
+    let launch_task = tokio::spawn({
+        let runtime = state.runtime.clone();
+        let id = profile.id.clone();
+        async move { runtime.launch(&id, LaunchReq::default()).await }
+    });
+    wait_for_file(&started).await;
+
+    let shutdown_task = tokio::spawn({
+        let runtime = state.runtime.clone();
+        async move { runtime.shutdown_all().await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!shutdown_task.is_finished(), "shutdown must wait for in-flight launch");
+
+    fs::write(&release, "go").unwrap();
+    let launch_result = tokio::time::timeout(Duration::from_secs(5), launch_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(launch_result.is_ok(), "in-flight launch should finish before shutdown stops it");
+    tokio::time::timeout(Duration::from_secs(10), shutdown_task)
+        .await
+        .expect("shutdown should complete")
+        .unwrap();
+    assert!(!state.runtime.is_running(&profile.id).await);
+    assert!(!storage::run_marker_path(&state.data_dir, &profile.id)
+        .unwrap()
+        .exists());
+
+    match state.runtime.acquire_profile(&profile.id).await {
+        Ok(_) => panic!("operations must be rejected after shutdown"),
+        Err(err) => {
+            assert_eq!(err.code, "SHUTTING_DOWN");
+            assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 }

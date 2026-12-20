@@ -8,6 +8,7 @@
     daemonStarting: false,
     profiles: [],
     selectedId: null,
+    detailLoadingId: null,
     detailCache: null,
     fingerprintCache: null,
     statusCache: null,
@@ -133,6 +134,7 @@
       state.profiles = Array.isArray(listResp?.profiles) ? listResp.profiles : [];
       if (state.selectedId && !state.profiles.some((p) => p.id === state.selectedId)) {
         state.selectedId = null;
+        state.detailLoadingId = null;
         state.detailCache = null;
         state.fingerprintCache = null;
         state.statusCache = null;
@@ -163,9 +165,16 @@
   }
 
   async function selectProfile(id) {
+    if (state.selectedId !== id) {
+      state.detailCache = null;
+      state.fingerprintCache = null;
+      state.statusCache = null;
+      state.lastDetailKey = "";
+    }
     state.selectedId = id;
+    state.detailLoadingId = id;
     renderTable();
-    els.detailSubtitle.textContent = "加载中…";
+    renderDetail();
     try {
       const [profile, fingerprint, status] = await Promise.all([
         callApi("get_profile", { id }),
@@ -176,8 +185,14 @@
       state.detailCache = profile;
       state.fingerprintCache = fingerprint;
       state.statusCache = status;
+      state.detailLoadingId = null;
       renderDetail();
     } catch (err) {
+      if (state.selectedId !== id) return;
+      state.detailLoadingId = null;
+      state.detailCache = null;
+      state.fingerprintCache = null;
+      state.statusCache = null;
       showError(err);
       renderDetail();
     }
@@ -365,9 +380,16 @@
   }
 
   function renderDetail() {
-    const p = state.detailCache;
-    const fp = state.fingerprintCache;
-    const st = state.statusCache;
+    const p = state.detailCache && state.detailCache.id === state.selectedId
+      ? state.detailCache
+      : null;
+    const fp = p && state.fingerprintCache && state.detailCache?.id === state.selectedId
+      ? state.fingerprintCache
+      : null;
+    const st = p && state.statusCache && state.detailCache?.id === state.selectedId
+      ? state.statusCache
+      : null;
+    const loading = Boolean(state.selectedId) && state.detailLoadingId === state.selectedId;
     const listSummary = state.selectedId
       ? state.profiles.find((item) => item.id === state.selectedId) || null
       : null;
@@ -383,6 +405,7 @@
       p,
       fp,
       st,
+      loading,
       hasStorageState,
       storageUpdatedAt,
     });
@@ -394,11 +417,19 @@
     const container = els.detailBody;
     container.textContent = "";
 
-    if (!state.selectedId || !p) {
+    if (!state.selectedId) {
       els.detailSubtitle.textContent = "未选择";
       const empty = document.createElement("div");
       empty.className = "empty-detail";
       empty.textContent = "点击左侧配置行查看详情与指纹摘要";
+      container.appendChild(empty);
+      return;
+    }
+    if (!p) {
+      els.detailSubtitle.textContent = loading ? "加载中…" : "详情读取失败";
+      const empty = document.createElement("div");
+      empty.className = "empty-detail";
+      empty.textContent = loading ? "正在加载配置详情…" : "配置详情读取失败，请重试。";
       container.appendChild(empty);
       return;
     }
@@ -495,7 +526,9 @@
     btnClearStorage.className = "btn btn-sm btn-danger";
     btnClearStorage.textContent = "清除存储";
     btnClearStorage.disabled = !hasStorageState;
-    btnClearStorage.addEventListener("click", () => handleClearStorageState(p.id, btnClearStorage));
+    btnClearStorage.addEventListener("click", () =>
+      handleClearStorageState(p.id, p.name, btnClearStorage)
+    );
     vStorage.append(storageText, btnClearStorage);
     baseGrid.append(kStorage, vStorage);
 
@@ -617,7 +650,11 @@
     }
   }
 
-  async function handleClearStorageState(id, btn) {
+  async function handleClearStorageState(id, profileName, btn) {
+    const confirmed = window.confirm(
+      `确定要清除配置「${profileName}」的已保存 Cookie/存储快照吗？不会关闭运行中的浏览器或清除 Chrome 原生用户目录。`
+    );
+    if (!confirmed) return;
     if (btn) {
       btn.disabled = true;
       btn.textContent = "清除中…";
@@ -648,6 +685,7 @@
       await callApi("delete_profile", { id: profile.id });
       if (state.selectedId === profile.id) {
         state.selectedId = null;
+        state.detailLoadingId = null;
         state.detailCache = null;
         state.fingerprintCache = null;
         state.statusCache = null;

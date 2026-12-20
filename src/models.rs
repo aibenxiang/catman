@@ -253,6 +253,10 @@ pub struct RunMarker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp: Option<String>,
     pub started_at: DateTime<Utc>,
+    /// Monotonic per-daemon process generation so an old supervisor cannot
+    /// remove the marker belonging to a newer launch with the same profile id.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -296,6 +300,14 @@ impl ApiError {
 
     pub fn internal(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, code, message)
+    }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SHUTTING_DOWN",
+            message,
+        )
     }
 }
 

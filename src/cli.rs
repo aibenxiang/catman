@@ -127,6 +127,8 @@ pub struct EditProfileArgs {
     pub notes: Option<String>,
     #[arg(long = "start-url")]
     pub start_urls: Vec<String>,
+    #[arg(long, conflicts_with = "start_urls")]
+    pub clear_start_urls: bool,
 }
 
 #[derive(Subcommand)]
@@ -343,6 +345,13 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                     "{}",
                     serde_json::to_string(&resp).map_err(|e| e.to_string())?
                 );
+                if !resp.ok {
+                    let reason = resp
+                        .error
+                        .as_deref()
+                        .unwrap_or("proxy check returned ok=false");
+                    return Err(format!("proxy check failed: {reason}"));
+                }
                 Ok(())
             }
         },
@@ -498,7 +507,9 @@ async fn dispatch_profile(action: ProfileCommands) -> Result<(), String> {
             if let Some(notes) = args.notes {
                 body.insert("notes".into(), Value::String(notes));
             }
-            if !args.start_urls.is_empty() {
+            if args.clear_start_urls {
+                body.insert("start_urls".into(), Value::Array(Vec::new()));
+            } else if !args.start_urls.is_empty() {
                 body.insert(
                     "start_urls".into(),
                     Value::Array(args.start_urls.into_iter().map(Value::String).collect()),

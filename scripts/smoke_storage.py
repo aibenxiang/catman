@@ -11,7 +11,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -22,6 +22,12 @@ from catman_session import open_session  # noqa: E402
 
 DEFAULT_BIN = REPO_ROOT / "target" / "release" / "catman"
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def require(condition: Any, message: str) -> None:
+    """Explicit business assertion that also holds under python -O."""
+    if not condition:
+        raise RuntimeError(message)
 
 
 def is_daemon_healthy(base_url: str) -> bool:
@@ -131,11 +137,12 @@ def main() -> int:
         with open_session(profile_id, url="https://example.com", stop_on_exit=True) as s2:
             cookies = s2.context.cookies()
             exp_cookie = [c for c in cookies if c.get("name") == "exp" and "example.com" in c.get("domain", "")]
-            assert exp_cookie and exp_cookie[0].get("value") == "v1", (
-                f"expected cookie exp=v1 for example.com, got: {cookies}"
+            require(
+                bool(exp_cookie) and exp_cookie[0].get("value") == "v1",
+                f"expected cookie exp=v1 for example.com, got: {cookies}",
             )
             ls_val = s2.page.evaluate("() => localStorage.getItem('k')")
-            assert ls_val == "v1", f"expected localStorage.k == 'v1', got: {ls_val!r}"
+            require(ls_val == "v1", f"expected localStorage.k == 'v1', got: {ls_val!r}")
             print(f"      restored cookie: {exp_cookie[0]['name']}={exp_cookie[0]['value']} (domain={exp_cookie[0]['domain']})")
             print(f"      restored localStorage.k: {ls_val!r}")
             print("      ASSERTION PASSED: cookie and localStorage persisted across stop/relaunch.")

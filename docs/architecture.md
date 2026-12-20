@@ -47,8 +47,9 @@
 | 配置 JSON | `<data_dir>/profiles/<id>.json` | — | 原子写 + `0600`；缺失 `engine` 字段的旧配置自动兼容为 `camoucat` |
 | Camoucat 存储态 | `<data_dir>/state/<id>.json` | — | Playwright `storage_state` JSON，`0600` |
 | Chrome 用户目录 | `<data_dir>/chrome-profiles/<id>/` | — | Chromium 原生 `--user-data-dir`，删除 profile 时连带清理 |
-| 运行标记与临时启动配置 | `<data_dir>/.run/<id>.json`、`<id>.launch.json` | — | daemon 重启构造 `RuntimeManager` 时自动清理残留标记 |
-| 引擎日志 | `<data_dir>/logs/<id>.log` | — | 持续追加侧车 stderr 或 Chrome stdout/stderr |
+| 运行标记与临时启动配置 | `<data_dir>/.run/<id>.json`、`<id>.launch.json` | — | 运行标记带 PID、generation 与时间；daemon 重启清理残留标记（不等同于回收崩溃前遗留进程） |
+| 引擎日志 | `<data_dir>/logs/<id>.log` | — | 追加侧车 stderr 或 Chrome stdout/stderr，创建/复用均为 `0600`；打开或写入失败会在 daemon stderr 发出警告并继续保留内存中的错误尾部 |
+| 存储状态版本 | `<data_dir>/state/<id>.rev` | — | 每次 PUT / DELETE 递增，用于 storage-state 的 ETag/If-Match 条件写回 |
 
 ---
 
@@ -64,7 +65,8 @@
 | `CATMAN_SIDECAR_BIN` | — | Daemon | 直接以二进制执行侧车（离线测试用 `tests/fake_sidecar.sh`） |
 | `CATMAN_CHROME_BIN` | — | Daemon | 显式指定 Chrome 内核可执行文件（若设且不存在，直接报错不回退） |
 | `CATMAN_CHROME_READY_TIMEOUT_MS` | `30000` | Daemon | Chrome `/json/version` 就绪轮询超时（毫秒） |
-| `CATMAN_BIN` | — | GUI | GUI「启动 daemon」按钮优先查找的 `catman` 可执行文件路径 |
+| `CATMAN_BIN` | — | GUI | GUI「启动 daemon」按钮优先查找的 `catman` 可执行文件路径（未设置时依次查 `~/.local/bin`、PATH、当前目录 `target/release`） |
+| `CATMAN_DEV_ROOT` | — | GUI（仅源码开发） | 可选；指向含 `sidecar/catman_sidecar.py` 的源码根，用于 dev 模式启动 daemon 时设置工作目录 |
 | `CATMAN_TEST_PROXY` | `socks5://127.0.0.1:1080` | 测试脚本 | `smoke_batch1.py` / `smoke_chrome.py` 默认代理覆盖 |
 
 ---
@@ -77,7 +79,7 @@
 2. 写入临时启动配置 `.run/<id>.launch.json`（含由 daemon 分配的空闲端口、`preset`、`proxy_url`、`headless` 等）。
 3. 侧车内部若存在 `proxy_url`，先用 `curl -x socks5h://... https://ipinfo.io/json` 获取出口 IP 字符串，再以 `geoip=<exit_ip>` 传入 `camoucat.server.launch_server`（绕过 `geoip=True` 在 SOCKS5 下的 SSL EOF 问题），并显式传入 `host="127.0.0.1"` 避免 macOS 默认监听 `[::1]`。
 4. daemon 等待 stdout 打印 `READY {"ws":"ws://127.0.0.1:<port>/camoucat"}`（超时 90s），随后删除临时启动配置。
-5. 停止时向侧车发送 `SIGTERM`（等待 ≤ 5s，超时 `SIGKILL`）。
+5. 停止时向侧车发送 `SIGTERM`（等待 ≤ 5s，超时向整个进程组发 `SIGKILL` 并最多再等 1s；仍未确认退出时返回 `500 STOP_FAILED`，不伪报已停止）。
 
 ### 2. `chrome` 引擎（`fingerprint-chromium` 148）
 
@@ -101,7 +103,8 @@
 | `--remote-debugging-port=<port>` | daemon 分配空闲端口 | 暴露 CDP：`http://127.0.0.1:<port>` |
 | `--no-first-run` / `--no-default-browser-check` | 固定开启 | 跳过首次引导弹窗 |
 | `--headless=new` | 仅 `headless=true` 时追加 | 新版无头模式 |
-| 末尾位置参数 | 校验后的 `http/https` URL 或 `about:blank` | 来自 `POST /launch` 的可选 `url` |
+| 末尾位置参数 | 校验后的 `http/https` URL 列表或 `about:blank` | 来自 `POST /launch` 的可选 `url`（覆盖）或 profile 的 `start_urls` |
 
 4. 以 `process_group(0)` 启动进程，使用 `.no_proxy()` 客户端每 50ms 轮询 `GET http://127.0.0.1:<port>/json/version`（默认超时 30s）。
-5. 停止时向主浏览器 PID 发送 `SIGTERM`（让 Chromium 正常刷新 Cookie SQLite 与 `localStorage`），超时 5s 再向整个进程组发送 `SIGKILL`。
+5. 末尾 URL 列表来自 `POST /launch` 的显式单个 `url`（覆盖），否则按 profile 的 `start_urls` 顺序传入；为空才回落 `about:blank`。Camoucat 原始 WebSocket 不自动导航，`catman_session.py` 在新 context 上按 `start_urls` 打开页面。
+6. 停止时向主浏览器 PID 发送 `SIGTERM`（让 Chromium 正常刷新 Cookie SQLite 与 `localStorage`），超时 5s 再向整个进程组发送 `SIGKILL`。

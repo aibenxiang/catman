@@ -43,8 +43,8 @@
 ## 前置依赖（Prerequisites）
 
 - **操作系统**：macOS arm64（Apple Silicon）
-- **Rust**：1.75+（`cargo` / `rustc`）
-- **Python**：≥ 3.11，建议自建独立虚拟环境安装 `camoucat[geoip]` 与 `playwright`，并通过 `CATMAN_PYTHON` 指定解释器（`catman` 默认调用 `python3`）
+- **Rust**：Cargo ≥ 1.78（`Cargo.lock` 使用格式 4；更高 MSRV 未单独验证）
+- **Python**：≥ 3.11（锁定集在 macOS arm64 / CPython 3.14 上验证）。仓库的 `requirements.lock` 固定了 Camoucat 0.5.12、camoucore 0.8.3、Playwright 1.62.0 及其传递依赖；通过 `CATMAN_PYTHON` 指定解释器（`catman` 默认调用 `python3`）
 - **Node.js**：≥ 18（**仅在从源码编译 Tauri GUI 时需要**，只使用 CLI / daemon / Playwright 时无需安装）
 - **curl**：系统自带 `curl`（侧车 `proxy-check` 与 GeoIP 出口解析依赖）
 
@@ -71,7 +71,7 @@ cargo test
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -U pip
-pip install "camoucat[geoip]" playwright
+pip install -r requirements.lock
 camoucat fetch
 
 export CATMAN_PYTHON="$(pwd)/.venv/bin/python"
@@ -149,10 +149,12 @@ with open_session("<profile_id>", url="https://example.com", stop_on_exit=True) 
 
 ```bash
 cd gui
-npm install
+npm ci
 npx tauri build
 open src-tauri/target/release/bundle/macos/catman-gui.app
 ```
+
+`catman-gui.app` 是**薄客户端，不打包 daemon、Python 侧车或浏览器内核**。启动前需让 `catman` 可通过 `CATMAN_BIN`、`~/.local/bin` 或 `PATH` 找到；daemon 仍需能按 `CATMAN_PYTHON` / `CATMAN_SIDECAR`（或其可执行文件邻近目录）定位 Camoucat 侧车。只在源码树内开发时才可额外设置 `CATMAN_DEV_ROOT` 指向仓库根。若未找到 daemon，GUI 会显示明确的启动错误，也可在终端手动运行 `catman serve --port 41080`。
 
 ---
 
@@ -165,6 +167,10 @@ open src-tauri/target/release/bundle/macos/catman-gui.app
 - **Chromium 版本锁定 148**：`fingerprint-chromium` 的 150 版本未提供 macOS 构建包，当前锁定使用 `148.0.7778.215`。
 - **ad-hoc 签名未公证**：自行下载的 `Chromium-148.app` 与本地编译的 `catman-gui.app` 默认采用 ad-hoc 签名，未经 Apple Developer 公证；若遇 Gatekeeper 拦截，需由用户按需自行处理或本地重签。
 - **单机自用定位**：仅面向本地单机使用，不提供云同步、多用户鉴权或团队协作功能。
+- **state 快照与原生浏览器数据不是同一份**：`DELETE /storage-state` 只删除 Camoucat 的 JSON 快照并推进版本（旧会话的 `If-Match` 回写会收到 `412`）；不会关闭运行中的浏览器，也不清除 Chrome 原生 `chrome-profiles/<id>/`。
+- **start_urls 的生效范围**：Chrome 在 `launch` 时打开配置的 `start_urls`（显式请求 `url` 优先）；Camoucat 的原始 WebSocket 客户端需自行导航，`scripts/catman_session.py` 在新 context 上会打开这些起始 URL。
+- **GUI 分发**：GUI 构建产物不自包含 daemon/sidecar/内核；分发或搬移 `.app` 时须同时提供这些外部依赖并配置路径。
+- **检测脚本退出码**：`detector_check.py` 采样完整且一致为 `0`，完整采样但两轮有变化为 `2`，必需采样/检测站失败导致无法结论为 `3`（并标 `inconclusive`）。
 
 ---
 

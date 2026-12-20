@@ -65,6 +65,49 @@ pub fn state_path(data_dir: &Path, id: &str) -> io::Result<PathBuf> {
     Ok(state_dir(data_dir).join(format!("{id}.json")))
 }
 
+fn state_revision_path(data_dir: &Path, id: &str) -> io::Result<PathBuf> {
+    if !validate_profile_id(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid profile id",
+        ));
+    }
+    Ok(state_dir(data_dir).join(format!("{id}.rev")))
+}
+
+/// Monotonic revision of a profile's saved storage state. It advances on
+/// successful PUT and explicit DELETE so a session holding an old snapshot
+/// cannot silently write back after the user cleared it.
+pub fn read_state_revision(data_dir: &Path, id: &str) -> io::Result<u64> {
+    let path = state_revision_path(data_dir, id)?;
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            trimmed.parse::<u64>().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid storage-state revision: {e}"),
+                )
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn bump_state_revision(data_dir: &Path, id: &str) -> io::Result<u64> {
+    let current = read_state_revision(data_dir, id)?;
+    let next = current.checked_add(1).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "storage-state revision overflow")
+    })?;
+    let path = state_revision_path(data_dir, id)?;
+    atomic_write_0600(&path, format!("{next}\n").as_bytes())?;
+    Ok(next)
+}
+
 pub fn run_marker_path(data_dir: &Path, id: &str) -> io::Result<PathBuf> {
     if !validate_profile_id(id) {
         return Err(io::Error::new(
@@ -183,17 +226,28 @@ pub fn delete_profile(data_dir: &Path, id: &str) -> io::Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    fs::remove_file(path)?;
+
+    // Clean derived data first. Keep the primary profile file until every
+    // derived artifact is gone so a partial failure remains retryable.
     if let Ok(marker) = run_marker_path(data_dir, id) {
-        let _ = fs::remove_file(marker);
+        remove_file_if_exists(&marker)?;
     }
-    let _ = delete_storage_state(data_dir, id);
-    if let Ok(chrome_dir) = chrome_profile_dir(data_dir, id) {
-        if chrome_dir.exists() {
-            let _ = fs::remove_dir_all(chrome_dir);
-        }
+    delete_storage_state(data_dir, id)?;
+    remove_file_if_exists(&state_revision_path(data_dir, id)?)?;
+    let chrome_dir = chrome_profile_dir(data_dir, id)?;
+    if chrome_dir.exists() {
+        fs::remove_dir_all(&chrome_dir)?;
     }
+    remove_file_if_exists(&path)?;
     Ok(true)
+}
+
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn read_storage_state(data_dir: &Path, id: &str) -> io::Result<Option<Vec<u8>>> {
@@ -240,8 +294,20 @@ pub fn write_run_marker(data_dir: &Path, marker: &RunMarker) -> io::Result<()> {
     atomic_write_0600(&path, &bytes)
 }
 
-pub fn remove_run_marker(data_dir: &Path, id: &str) {
-    if let Ok(path) = run_marker_path(data_dir, id) {
+/// Remove a marker only when it still belongs to the given process generation.
+/// This prevents a late supervisor of an old process from deleting the marker
+/// written by a newer launch of the same profile.
+pub fn remove_run_marker_if_matches(data_dir: &Path, id: &str, pid: u32, generation: u64) {
+    let Ok(path) = run_marker_path(data_dir, id) else {
+        return;
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(marker) = serde_json::from_str::<RunMarker>(&raw) else {
+        return;
+    };
+    if marker.pid == pid && marker.generation == generation {
         let _ = fs::remove_file(path);
     }
 }

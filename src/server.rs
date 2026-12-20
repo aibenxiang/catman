@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -302,16 +302,13 @@ async fn patch_profile(
     body: Bytes,
 ) -> Result<Json<Profile>, ApiError> {
     let req: PatchProfileReq = parse_json_body(&body)?;
-    let mut profile = load_profile_or_error(&state.data_dir, &id)?;
 
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(ApiError::bad_request("INVALID_NAME", "name must not be empty"));
         }
-        profile.name = trimmed.to_string();
     }
-
     if let Some(ref new_engine) = req.engine {
         if !is_valid_engine(new_engine) {
             return Err(ApiError::bad_request(
@@ -320,7 +317,6 @@ async fn patch_profile(
             ));
         }
     }
-
     if let Some(ref new_os) = req.os {
         if !is_valid_os(new_os) {
             return Err(ApiError::bad_request(
@@ -329,13 +325,15 @@ async fn patch_profile(
             ));
         }
     }
-
     if let Some(0) = req.chrome_seed {
         return Err(ApiError::bad_request(
             "INVALID_CHROME_SEED",
             "chrome_seed must be a non-zero 32-bit unsigned integer",
         ));
     }
+
+    let _guards = state.runtime.acquire_profile(&id).await?;
+    let mut profile = load_profile_or_error(&state.data_dir, &id)?;
 
     let engine_changed = req
         .engine
@@ -351,12 +349,34 @@ async fn patch_profile(
         .chrome_seed
         .map(|s| Some(s) != profile.chrome_seed)
         .unwrap_or(false);
+    let proxy_update: Option<Option<String>> = if req.clear_proxy == Some(true) {
+        Some(None)
+    } else if let Some(ref proxy_url) = req.proxy_url {
+        let trimmed = proxy_url.trim();
+        Some(if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        })
+    } else {
+        None
+    };
+    let proxy_changed = proxy_update
+        .as_ref()
+        .map(|new_proxy| new_proxy != &profile.proxy_url)
+        .unwrap_or(false);
 
-    if (engine_changed || os_changed || seed_changed) && state.runtime.is_running(&id).await {
+    if (engine_changed || os_changed || seed_changed || proxy_changed)
+        && state.runtime.is_running(&id).await
+    {
         return Err(ApiError::conflict(
             "PROFILE_RUNNING",
-            "cannot change engine, os, or chrome_seed while profile is running",
+            "cannot change engine, os, chrome_seed, or proxy_url while profile is running",
         ));
+    }
+
+    if let Some(ref name) = req.name {
+        profile.name = name.trim().to_string();
     }
 
     if let Some(new_os) = req.os {
@@ -380,15 +400,8 @@ async fn patch_profile(
         }
     }
 
-    if req.clear_proxy == Some(true) {
-        profile.proxy_url = None;
-    } else if let Some(proxy_url) = req.proxy_url {
-        let trimmed = proxy_url.trim().to_string();
-        profile.proxy_url = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        };
+    if let Some(proxy) = proxy_update {
+        profile.proxy_url = proxy;
     }
 
     if let Some(headless) = req.headless {
@@ -416,6 +429,7 @@ async fn delete_profile(
     if !storage::validate_profile_id(&id) {
         return Err(ApiError::bad_request("INVALID_ID", "invalid profile id"));
     }
+    let _guards = state.runtime.acquire_profile(&id).await?;
     if state.runtime.is_running(&id).await {
         return Err(ApiError::conflict(
             "PROFILE_RUNNING",
@@ -453,6 +467,7 @@ async fn redraw_preset(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<FingerprintResponse>, ApiError> {
+    let _guards = state.runtime.acquire_profile(&id).await?;
     let mut profile = load_profile_or_error(&state.data_dir, &id)?;
     if state.runtime.is_running(&id).await {
         return Err(ApiError::conflict(
@@ -479,14 +494,13 @@ async fn launch_profile(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<crate::models::LaunchResp>, ApiError> {
-    let profile = load_profile_or_error(&state.data_dir, &id)?;
     let req: LaunchReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
         LaunchReq::default()
     } else {
         parse_json_body(&body)?
     };
 
-    let resp = state.runtime.launch(&profile, req).await?;
+    let resp = state.runtime.launch(&id, req).await?;
     Ok(Json(resp))
 }
 
@@ -494,8 +508,9 @@ async fn stop_profile(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<StopResp>, ApiError> {
+    let _guards = state.runtime.acquire_profile(&id).await?;
     let _profile = load_profile_or_error(&state.data_dir, &id)?;
-    let stopped = state.runtime.stop(&id).await?;
+    let stopped = state.runtime.stop_locked(&id).await?;
     Ok(Json(StopResp { stopped }))
 }
 
@@ -507,24 +522,41 @@ async fn profile_status(
     Ok(Json(state.runtime.status(&id).await))
 }
 
+fn state_etag_value(revision: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"{revision}\""))
+        .expect("numeric storage-state ETag is always a valid header value")
+}
+
 async fn get_storage_state(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
+    let _guards = state.runtime.acquire_profile(&id).await?;
     let _profile = load_profile_or_error(&state.data_dir, &id)?;
-    let bytes = storage::read_storage_state(&state.data_dir, &id)
-        .map_err(|e| ApiError::internal("STORAGE_ERROR", format!("failed to read storage state: {e}")))?
-        .ok_or_else(|| {
-            ApiError::new(
+    let revision = storage::read_state_revision(&state.data_dir, &id).map_err(|e| {
+        ApiError::internal("STORAGE_ERROR", format!("failed to read storage state revision: {e}"))
+    })?;
+    let etag = state_etag_value(revision);
+    let bytes = match storage::read_storage_state(&state.data_dir, &id).map_err(|e| {
+        ApiError::internal("STORAGE_ERROR", format!("failed to read storage state: {e}"))
+    })? {
+        Some(bytes) => bytes,
+        None => {
+            let error = ApiError::new(
                 StatusCode::NOT_FOUND,
                 "NO_STORAGE_STATE",
                 format!("no storage state for profile {id}"),
-            )
-        })?;
+            );
+            let mut resp = error.into_response();
+            resp.headers_mut().insert(header::ETAG, etag);
+            return Ok(resp);
+        }
+    };
 
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ETAG, etag)
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
@@ -532,9 +564,26 @@ async fn get_storage_state(
 async fn put_storage_state(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
+    let _guards = state.runtime.acquire_profile(&id).await?;
     let _profile = load_profile_or_error(&state.data_dir, &id)?;
+    let current_revision = storage::read_state_revision(&state.data_dir, &id).map_err(|e| {
+        ApiError::internal("STORAGE_ERROR", format!("failed to read storage state revision: {e}"))
+    })?;
+    if let Some(if_match) = headers.get(header::IF_MATCH) {
+        let expected = if_match.to_str().ok().map(str::trim);
+        let current = format!("\"{current_revision}\"");
+        if expected != Some(current.as_str()) {
+            return Err(ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "STORAGE_STATE_STALE",
+                "saved storage state changed or was cleared; re-open the session before writing it back",
+            ));
+        }
+    }
+
     let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
         ApiError::bad_request("INVALID_STORAGE_STATE", format!("invalid JSON body: {e}"))
     })?;
@@ -553,6 +602,9 @@ async fn put_storage_state(
     storage::write_storage_state(&state.data_dir, &id, &body).map_err(|e| {
         ApiError::internal("STORAGE_ERROR", format!("failed to save storage state: {e}"))
     })?;
+    storage::bump_state_revision(&state.data_dir, &id).map_err(|e| {
+        ApiError::internal("STORAGE_ERROR", format!("failed to update storage state revision: {e}"))
+    })?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -561,9 +613,13 @@ async fn delete_storage_state(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let _guards = state.runtime.acquire_profile(&id).await?;
     let _profile = load_profile_or_error(&state.data_dir, &id)?;
     storage::delete_storage_state(&state.data_dir, &id).map_err(|e| {
         ApiError::internal("STORAGE_ERROR", format!("failed to delete storage state: {e}"))
+    })?;
+    storage::bump_state_revision(&state.data_dir, &id).map_err(|e| {
+        ApiError::internal("STORAGE_ERROR", format!("failed to update storage state revision: {e}"))
     })?;
     Ok(StatusCode::NO_CONTENT)
 }

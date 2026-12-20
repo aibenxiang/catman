@@ -22,6 +22,12 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULT_PROXY = os.environ.get("CATMAN_TEST_PROXY", "socks5://127.0.0.1:1080")
 
 
+def require(condition: Any, message: str) -> None:
+    """Explicit business assertion that also holds under python -O."""
+    if not condition:
+        raise RuntimeError(message)
+
+
 def is_daemon_healthy(base_url: str) -> bool:
     try:
         with _NO_PROXY_OPENER.open(f"{base_url}/v1/health", timeout=1.5) as resp:
@@ -143,13 +149,16 @@ def main() -> int:
         print(f"[2/6] Created chrome profile: {created}")
 
         proxy_json = json.loads(run_cli(bin_path, env, ["proxy", "check", args.proxy]))
-        assert proxy_json.get("ok") is True, f"proxy check failed: {proxy_json}"
+        require(proxy_json.get("ok") is True, f"proxy check failed: {proxy_json}")
 
         launch1 = json.loads(run_cli(bin_path, env, ["launch", profile_id]))
         print(f"[3/6] Launch #1: {json.dumps(launch1)}")
-        assert launch1.get("ws") is None, f"expected ws=None, got {launch1}"
+        require(launch1.get("ws") is None, f"expected ws=None, got {launch1}")
         cdp1 = launch1.get("cdp")
-        assert cdp1 and cdp1.startswith("http://127.0.0.1:"), f"expected cdp URL, got {launch1}"
+        require(
+            bool(cdp1) and str(cdp1).startswith("http://127.0.0.1:"),
+            f"expected cdp URL, got {launch1}",
+        )
 
         r1 = probe_chrome_round(cdp1)
         ip1 = r1["ipinfo"].get("ip")
@@ -158,15 +167,18 @@ def main() -> int:
         print(f"      fp #1:     {json.dumps(fp1)}")
         expected_ip = os.environ.get("CATMAN_TEST_EXPECTED_IP") or proxy_json.get("exit_ip")
         if expected_ip:
-            assert ip1 == expected_ip, f"expected IP {expected_ip}, got {ip1!r}"
+            require(ip1 == expected_ip, f"expected IP {expected_ip}, got {ip1!r}")
         else:
-            assert bool(ip1), f"expected non-empty exit IP, got {ip1!r}"
+            require(bool(ip1), f"expected non-empty exit IP, got {ip1!r}")
         expected_tz = proxy_json.get("timezone")
         if expected_tz:
-            assert fp1["tz"] == expected_tz, f"expected {expected_tz}, got {fp1['tz']!r}"
-        assert "Chrome/148" in fp1["ua"], f"expected Chrome/148 in UA, got {fp1['ua']!r}"
-        assert fp1["platformVersion"] == "15.2.0", f"expected platformVersion 15.2.0, got {fp1['platformVersion']!r}"
-        assert fp1["webdriver"] is False, f"expected webdriver=False, got {fp1['webdriver']!r}"
+            require(fp1["tz"] == expected_tz, f"expected {expected_tz}, got {fp1['tz']!r}")
+        require("Chrome/148" in fp1["ua"], f"expected Chrome/148 in UA, got {fp1['ua']!r}")
+        require(
+            fp1["platformVersion"] == "15.2.0",
+            f"expected platformVersion 15.2.0, got {fp1['platformVersion']!r}",
+        )
+        require(fp1["webdriver"] is False, f"expected webdriver=False, got {fp1['webdriver']!r}")
 
         print("[4/6] Writing cookie exp=cv1 and localStorage.k=cv1 on https://example.com")
         with sync_playwright() as pw:
@@ -193,7 +205,7 @@ def main() -> int:
 
         stop1 = json.loads(run_cli(bin_path, env, ["stop", profile_id]))
         print(f"[5/6] Stop #1: {json.dumps(stop1)}")
-        assert stop1.get("stopped") is True
+        require(stop1.get("stopped") is True, f"expected stopped=true, got {stop1}")
 
         launch2 = json.loads(run_cli(bin_path, env, ["launch", profile_id]))
         print(f"[6/6] Launch #2: {json.dumps(launch2)}")
@@ -209,11 +221,12 @@ def main() -> int:
                 exp_cookie = [
                     c for c in cookies if c.get("name") == "exp" and "example.com" in c.get("domain", "")
                 ]
-                assert exp_cookie and exp_cookie[0].get("value") == "cv1", (
-                    f"expected cookie exp=cv1, got {cookies}"
+                require(
+                    bool(exp_cookie) and exp_cookie[0].get("value") == "cv1",
+                    f"expected cookie exp=cv1, got {cookies}",
                 )
                 ls_val = page.evaluate("() => localStorage.getItem('k')")
-                assert ls_val == "cv1", f"expected localStorage.k == 'cv1', got {ls_val!r}"
+                require(ls_val == "cv1", f"expected localStorage.k == 'cv1', got {ls_val!r}")
                 fp2 = page.evaluate(
                     """() => ({
                         ua: navigator.userAgent,
@@ -227,8 +240,8 @@ def main() -> int:
         print(f"      restored cookie: {exp_cookie[0]['name']}={exp_cookie[0]['value']}")
         print(f"      restored localStorage.k: {ls_val!r}")
         print(f"      fp #2:     {json.dumps(fp2)}")
-        assert fp2["ua"] == fp1["ua"], f"UA changed across launches: {fp1['ua']} != {fp2['ua']}"
-        assert fp2["tz"] == fp1["tz"], f"tz changed across launches: {fp1['tz']} != {fp2['tz']}"
+        require(fp2["ua"] == fp1["ua"], f"UA changed across launches: {fp1['ua']} != {fp2['ua']}")
+        require(fp2["tz"] == fp1["tz"], f"tz changed across launches: {fp1['tz']} != {fp2['tz']}")
         print("      ASSERTION PASSED: cookie, localStorage, UA, and tz persisted across stop/relaunch.")
         return 0
     finally:

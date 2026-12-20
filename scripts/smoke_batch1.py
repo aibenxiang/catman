@@ -20,6 +20,12 @@ DEFAULT_BIN = REPO_ROOT / "target" / "release" / "catman"
 DEFAULT_PROXY = os.environ.get("CATMAN_TEST_PROXY", "socks5://127.0.0.1:1080")
 
 
+def require(condition: Any, message: str) -> None:
+    """Explicit business assertion that also holds under python -O."""
+    if not condition:
+        raise RuntimeError(message)
+
+
 def run_cli(bin_path: Path, env: Dict[str, str], args: list[str]) -> str:
     proc = subprocess.run(
         [str(bin_path), *args],
@@ -118,7 +124,9 @@ def main() -> int:
         proxy_out = run_cli(bin_path, env, ["proxy", "check", args.proxy])
         print(f"      proxy check: {proxy_out}")
         proxy_json = json.loads(proxy_out)
-        assert proxy_json.get("ok") is True, f"proxy check failed: {proxy_json}"
+        require(proxy_json.get("ok") is True, f"proxy check failed: {proxy_json}")
+        expected_ip = proxy_json.get("exit_ip")
+        require(bool(expected_ip), f"proxy check returned no exit_ip: {proxy_json}")
 
         print(f"[4/6] First launch for {profile_id}")
         launch1_args = ["launch", profile_id]
@@ -131,6 +139,12 @@ def main() -> int:
         fp1, ip1 = inspect_via_playwright(launch1["ws"], check_ip=True)
         print(f"      ipinfo.io (browser): {json.dumps(ip1, ensure_ascii=False)}")
         print(f"      fingerprint #1:      {json.dumps(fp1, ensure_ascii=False)}")
+        if not isinstance(ip1, dict):
+            raise RuntimeError(f"browser ipinfo missing: {ip1!r}")
+        require(
+            bool(ip1.get("ip")) and ip1.get("ip") == expected_ip,
+            f"browser egress IP mismatch: expected {expected_ip!r}, got {ip1}",
+        )
 
         print(f"[5/6] Stopping {profile_id}")
         stop1_out = run_cli(bin_path, env, ["stop", profile_id])
@@ -141,13 +155,26 @@ def main() -> int:
         print(f"      launch #2: {launch2_out}")
         launch2 = json.loads(launch2_out)
 
-        fp2, _ = inspect_via_playwright(launch2["ws"], check_ip=False)
+        fp2, ip2 = inspect_via_playwright(launch2["ws"], check_ip=True)
+        print(f"      ipinfo.io (browser #2): {json.dumps(ip2, ensure_ascii=False)}")
         print(f"      fingerprint #2:      {json.dumps(fp2, ensure_ascii=False)}")
+        if not isinstance(ip2, dict):
+            raise RuntimeError(f"browser ipinfo missing on relaunch: {ip2!r}")
+        require(
+            bool(ip2.get("ip")) and ip2.get("ip") == expected_ip,
+            f"browser egress IP mismatch on relaunch: expected {expected_ip!r}, got {ip2}",
+        )
 
-        assert fp1["userAgent"] == fp2["userAgent"], f"UA mismatch: {fp1} vs {fp2}"
-        assert fp1["screenWidth"] == fp2["screenWidth"], f"screenWidth mismatch: {fp1} vs {fp2}"
-        assert fp1["screenHeight"] == fp2["screenHeight"], f"screenHeight mismatch: {fp1} vs {fp2}"
-        print("      ASSERTION PASSED: UA and screen dimensions match across launches.")
+        require(fp1["userAgent"] == fp2["userAgent"], f"UA mismatch: {fp1} vs {fp2}")
+        require(
+            fp1["screenWidth"] == fp2["screenWidth"],
+            f"screenWidth mismatch: {fp1} vs {fp2}",
+        )
+        require(
+            fp1["screenHeight"] == fp2["screenHeight"],
+            f"screenHeight mismatch: {fp1} vs {fp2}",
+        )
+        print("      ASSERTION PASSED: UA, screen dimensions, and egress IP match across launches.")
         return 0
     finally:
         if profile_id:

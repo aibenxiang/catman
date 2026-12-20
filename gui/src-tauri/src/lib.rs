@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -126,11 +126,13 @@ fn read_token() -> Result<String, GuiError> {
 }
 
 fn repo_root_hint() -> Option<PathBuf> {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(|gui_dir| gui_dir.parent())
-        .map(|root| root.to_path_buf())
+    let raw = std::env::var("CATMAN_DEV_ROOT").ok()?;
+    let root = PathBuf::from(raw.trim());
+    if root.join("sidecar").join("catman_sidecar.py").is_file() {
+        Some(root)
+    } else {
+        None
+    }
 }
 
 fn find_catman_bin() -> Option<PathBuf> {
@@ -141,6 +143,13 @@ fn find_catman_bin() -> Option<PathBuf> {
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let candidate = home.join(".local").join("bin").join("catman");
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
 
@@ -280,7 +289,7 @@ async fn start_daemon(state: tauri::State<'_, AppState>) -> Result<Value, GuiErr
     let bin = find_catman_bin().ok_or_else(|| {
         GuiError::client_error(
             "BIN_NOT_FOUND",
-            "找不到 catman 二进制，请先构建并在终端执行: target/release/catman serve --port 41080",
+            "找不到 catman 二进制：请设置 CATMAN_BIN，或将其放入 ~/.local/bin 或 PATH；也可在终端执行 catman serve --port 41080",
         )
     })?;
 

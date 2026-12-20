@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -406,6 +408,20 @@ def visit_site(context: Any, url: str, parser: Any) -> Dict[str, Any]:
             pass
 
 
+def _redact_proxy_url(raw: Any) -> Optional[str]:
+    """Keep a proxy address useful for diagnostics but never persist credentials."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parts = urlsplit(raw.strip())
+        netloc = parts.netloc
+        if "@" in netloc:
+            netloc = "***@" + netloc.rsplit("@", 1)[1]
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        return "***"
+
+
 def run_single_round(profile_id: str, round_index: int) -> Dict[str, Any]:
     with open_session(profile_id, url=None, stop_on_exit=True) as session:
         probe = collect_local_probe(session.context)
@@ -423,12 +439,71 @@ def run_single_round(profile_id: str, round_index: int) -> Dict[str, Any]:
                 "name": session.profile.get("name"),
                 "engine": session.profile.get("engine", session.engine),
                 "os": session.profile.get("os"),
-                "proxy_url": session.profile.get("proxy_url"),
+                "proxy_url": _redact_proxy_url(session.profile.get("proxy_url")),
             },
             "probe": probe,
             "ipinfo": ipinfo,
             "sites": sites,
         }
+
+
+def _is_valid_field(field: str, value: Any, round_data: Dict[str, Any]) -> bool:
+    """Whether a comparable field contains a real sample (not a missing/error value)."""
+    probe = round_data.get("probe") or {}
+    if field == "ip":
+        info = round_data.get("ipinfo") or {}
+        return (
+            not info.get("error")
+            and isinstance(value, str)
+            and bool(value.strip())
+        )
+    if field == "screen":
+        return (
+            isinstance(value, list)
+            and len(value) >= 2
+            and all(isinstance(v, int) for v in value[:3])
+        )
+    if field == "languages":
+        return (
+            isinstance(value, list)
+            and len(value) > 0
+            and all(isinstance(v, str) and bool(v.strip()) for v in value)
+        )
+    if field == "canvasHash":
+        return bool(value) and not probe.get("canvasError")
+    if field == "audioHash":
+        return bool(value) and not probe.get("audioError")
+    if field in ("webglVendor", "webglRenderer"):
+        return isinstance(value, str) and bool(value.strip()) and not probe.get("webglError")
+    return isinstance(value, str) and bool(value.strip())
+
+
+def round_integrity_issues(round_data: Dict[str, Any]) -> List[str]:
+    """List missing/error samples that make a round unusable as stable evidence."""
+    issues: List[str] = []
+    probe = round_data.get("probe")
+    if not isinstance(probe, dict):
+        issues.append("probe missing")
+        probe = {}
+    for field in COMPARE_FIELDS:
+        value = (
+            (round_data.get("ipinfo") or {}).get("ip")
+            if field == "ip"
+            else probe.get(field)
+        )
+        if not _is_valid_field(field, value, round_data):
+            issues.append(f"{'ipinfo' if field == 'ip' else 'probe'}.{field} missing or invalid")
+    sites = round_data.get("sites")
+    if not isinstance(sites, dict):
+        issues.append("sites missing")
+        sites = {}
+    for key, _url, _parser in SITES:
+        site = sites.get(key)
+        if not isinstance(site, dict):
+            issues.append(f"sites.{key} missing")
+        elif site.get("error"):
+            issues.append(f"sites.{key}: {str(site['error'])[:120]}")
+    return issues
 
 
 def compare_rounds(r1: Dict[str, Any], r2: Dict[str, Any]) -> Dict[str, Any]:
@@ -438,17 +513,29 @@ def compare_rounds(r1: Dict[str, Any], r2: Dict[str, Any]) -> Dict[str, Any]:
         return round_data.get("probe", {}).get(field)
 
     changed_fields: List[str] = []
+    unavailable_fields: List[str] = []
     diffs: Dict[str, Dict[str, Any]] = {}
     for field in COMPARE_FIELDS:
         v1 = extract_field(r1, field)
         v2 = extract_field(r2, field)
+        if not (_is_valid_field(field, v1, r1) and _is_valid_field(field, v2, r2)):
+            unavailable_fields.append(field)
+            continue
         if v1 != v2:
             changed_fields.append(field)
             diffs[field] = {"round1": v1, "round2": v2}
 
+    if unavailable_fields:
+        status = "inconclusive"
+    elif changed_fields:
+        status = "changed"
+    else:
+        status = "stable"
     return {
-        "stable": len(changed_fields) == 0,
+        "stable": status == "stable",
+        "status": status,
         "changed_fields": changed_fields,
+        "unavailable_fields": unavailable_fields,
         "diffs": diffs,
     }
 
@@ -527,8 +614,10 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 "",
                 "## 两轮一致性对比（`--compare`）",
                 "",
+                f"- `status`: `{cmp_res['status']}`",
                 f"- `stable`: `{str(cmp_res['stable']).lower()}`",
                 f"- `changed_fields`: `{cmp_res['changed_fields']}`",
+                f"- `unavailable_fields`: `{cmp_res.get('unavailable_fields', [])}`",
             ]
         )
         if cmp_res["diffs"]:
@@ -538,6 +627,19 @@ def render_markdown(report: Dict[str, Any]) -> str:
             for k, v in cmp_res["diffs"].items():
                 lines.append(f"| `{k}` | `{v['round1']}` | `{v['round2']}` |")
 
+    integrity = report.get("integrity")
+    if integrity is not None:
+        lines.extend(
+            [
+                "",
+                "## 采样完整性",
+                "",
+                f"- `complete`: `{str(integrity['complete']).lower()}`",
+            ]
+        )
+        for issue in integrity.get("issues", []):
+            lines.append(f"- `{issue}`")
+
     lines.append("")
     return "\n".join(lines)
 
@@ -545,6 +647,17 @@ def render_markdown(report: Dict[str, Any]) -> str:
 def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip())
     return cleaned or "profile"
+
+
+def _write_private_text(path: Path, text: str) -> None:
+    """Write a diagnostic report containing profile metadata with 0600 permissions."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def main() -> int:
@@ -564,20 +677,40 @@ def main() -> int:
     print(f"[detector] Running round 1 for profile {args.profile_id} ...", flush=True)
     rounds.append(run_single_round(args.profile_id, 1))
 
-    exit_code = 0
     compare_result: Optional[Dict[str, Any]] = None
     if args.compare:
         print(f"[detector] Running round 2 for profile {args.profile_id} ...", flush=True)
         rounds.append(run_single_round(args.profile_id, 2))
         compare_result = compare_rounds(rounds[0], rounds[1])
-        if not compare_result["stable"]:
-            exit_code = 2
+
+    integrity_issues: List[str] = []
+    for round_data in rounds:
+        for issue in round_integrity_issues(round_data):
+            integrity_issues.append(f"round {round_data['round']}: {issue}")
+    integrity_complete = not integrity_issues and (
+        compare_result is None or not compare_result["unavailable_fields"]
+    )
+
+    exit_code = 0
+    if compare_result is not None:
+        if not integrity_complete:
+            exit_code = 3  # inconclusive: required samples or detector sites failed
+        elif not compare_result["stable"]:
+            exit_code = 2  # complete data but changed between rounds
+    elif integrity_issues:
+        exit_code = 3
 
     now_utc = datetime.now(timezone.utc)
     ts = now_utc.strftime("%Y%m%dT%H%M%SZ")
     profile_name = sanitize_filename(rounds[0]["profile"].get("name") or args.profile_id)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir_existed = out_dir.exists()
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not out_dir_existed:
+        try:
+            os.chmod(out_dir, 0o700)
+        except OSError:
+            pass
 
     stem = f"detector_{profile_name}_{ts}"
     json_path = out_dir / f"{stem}.json"
@@ -587,20 +720,32 @@ def main() -> int:
         "generated_at_utc": now_utc.isoformat(),
         "profile_id": args.profile_id,
         "rounds": rounds,
+        "integrity": {
+            "complete": integrity_complete,
+            "issues": integrity_issues,
+        },
     }
     if compare_result is not None:
         report["compare"] = compare_result
 
-    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    md_text = render_markdown(report)
-    md_path.write_text(md_text, encoding="utf-8")
+    _write_private_text(
+        json_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+    )
+    _write_private_text(md_path, render_markdown(report))
 
     print(f"json_report: {json_path}")
     print(f"md_report:   {md_path}")
+    print(f"integrity: complete={str(integrity_complete).lower()} issues={len(integrity_issues)}")
     if compare_result is not None:
         print(
-            f"compare: stable={compare_result['stable']} changed_fields={compare_result['changed_fields']}"
+            f"compare: status={compare_result['status']} stable={compare_result['stable']} "
+            f"changed_fields={compare_result['changed_fields']} "
+            f"unavailable_fields={compare_result['unavailable_fields']}"
         )
+    if exit_code == 3:
+        print("detector result is INCOMPLETE/INCONCLUSIVE (exit 3)", file=sys.stderr)
+    elif exit_code == 2:
+        print("detector result CHANGED between rounds (exit 2)", file=sys.stderr)
     return exit_code
 
 

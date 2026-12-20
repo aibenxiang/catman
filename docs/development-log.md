@@ -51,6 +51,14 @@
   - `smoke_chrome.py` 验证 UA（`Chrome/148.0.0.0`）、UA-CH（`platformVersion = "15.2.0"`）、`navigator.webdriver = false` 以及 Cookie/localStorage 跨重启保留；
   - `detector_check.py --compare` 实测 `iphey = Trustworthy`、`sannysoft failed_count = 0 / 57`、`stable = true`。
 
+### 审计整改轮：生命周期一致性、脚本可靠性与发布卫生
+
+- **生命周期**：launch / stop / patch / redraw / delete 与 storage-state 读写按 profile 串行化；启动中的 profile 不能被删除或改为漂移代理；daemon 关闭会阻止新操作、等待已接纳 launch 并停止。
+- **进程与清理**：Camoucat 使用独立进程组，`draw-preset` / `proxy-check` 超时统一 kill + wait；停止无法确认退出时返回 `STOP_FAILED`；运行标记带 PID + generation，只清理匹配项。删除 profile 遇到派生目录清理失败会保留可重试状态。
+- **会话与报告**：storage-state 增加单调 revision 与 `ETag`/`If-Match`；清除快照后旧会话回写得到 412。`catman_session.py` 的保存、close、stop 分别执行，保留主体异常；`detector_check.py` 把缺失/报错采样判为 `inconclusive`（退出 3），报告以 `0600` 写入并对代理 userinfo 脱敏。
+- **GUI / 输入 / 分发**：GUI 丢弃切换 profile 后的旧详情回调、清除快照前二次确认、去除非运行期可见的编译期仓库路径回退并优先查找 `~/.local/bin/catman`；Chrome 启动传全部 `start_urls`，会话助手在新建 context 打开它们；`gui/package-lock.json` 指向官方 npm registry。
+- **验证基线**：新增生命周期竞态、关闭 in-flight、marker 代次、storage-state 412、超时进程组回收与 CLI 等 Rust 用例，离线集成测试 **17 项**；新增 Python mock 单测 **7 项**；均不依赖真实浏览器或外网。发布元数据补齐 `requirements.lock`、Cargo ≥1.78 / lockfile v4 说明与 `NOTICE` 许可范围。
+
 ### 图标设计（Candidate A 方案）
 
 - 采用「经典旋转弧外圈 + 白间隔环 + 中心双半脑（左暖珊瑚有机脑回 / 右冷青蓝机械电路）」的 **Candidate A** 构图；
@@ -72,6 +80,12 @@
    - 若直接向整个进程组发 `SIGTERM` 或 `SIGKILL`，Chromium Network Service 尚未把 SQLite Cookie 刷盘即被终止。改为先向主浏览器 PID 发 `SIGTERM`，等待最多 5 秒优雅退出后再兜底进程组 `SIGKILL`。
 6. **`GET /v1/profiles/{id}/fingerprint` 摘要 ≠ 完整运行时指纹**
    - 该接口返回的是配置静态摘要（Camoucat 从 preset 提取关键字段，Chrome 返回 `chrome_seed` 与提示）；实际浏览器运行时的完整环境值（如代理注入后的时区/语言、macOS 宿主 WebGL 等）应以运行时探针或 `detector_check.py` 实测为准。
+7. **生命周期只锁“已登记 running”会漏掉启动窗口**
+   - 子进程从 spawn 到 READY 最长等待 90 秒；期间若只查 running map，删除/修改/再次启动可能交错并让旧启动回写复活已删 profile。写操作必须用 per-profile 生命周期锁覆盖整个启动/变更/停止过程，并在获得锁后重新读取配置；关闭时先阻塞新操作，再等待已接纳启动。
+8. **比较两轮空结果不等于“稳定”**
+   - 若两轮都因检测站超时或字段缺失返回空值，直接比较相等会误报 `stable: true`。先判定必需字段有效且检测站无错误，否则输出 `inconclusive` 并非零退出；报告写盘用私有权限并对代理凭据脱敏。
+9. **快照清除后旧会话仍可能写回**
+   - 清除 `storage-state` 不会关闭运行中的会话；若会话退出时无条件 PUT，会复活已清除的 Cookie。用 revision ETag + `If-Match` 做条件写回，冲突返回 `412 STALE`，让旧会话明确失败而非默默覆盖。
 
 ---
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 
 use crate::config::{self, SidecarTarget};
 use crate::models::{ApiError, LaunchReq, LaunchResp, Profile, ProxyCheckResp, RunMarker, StatusResp};
@@ -31,6 +31,7 @@ pub struct RunningProcess {
     pub cdp: Option<String>,
     pub is_process_group: bool,
     pub intentionally_stopped: Arc<AtomicBool>,
+    pub generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +45,10 @@ pub struct RuntimeManager {
     sidecar: SidecarTarget,
     running: Arc<RwLock<HashMap<String, RunningProcess>>>,
     last_errors: Arc<RwLock<HashMap<String, String>>>,
-    launch_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    lifecycle_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    lifecycle_gate: Arc<RwLock<()>>,
+    closing: Arc<AtomicBool>,
+    next_generation: Arc<AtomicU64>,
 }
 
 impl RuntimeManager {
@@ -55,15 +59,45 @@ impl RuntimeManager {
             sidecar,
             running: Arc::new(RwLock::new(HashMap::new())),
             last_errors: Arc::new(RwLock::new(HashMap::new())),
-            launch_locks: Arc::new(Mutex::new(HashMap::new())),
+            lifecycle_locks: Arc::new(Mutex::new(HashMap::new())),
+            lifecycle_gate: Arc::new(RwLock::new(())),
+            closing: Arc::new(AtomicBool::new(false)),
+            next_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
     async fn lock_for(&self, id: &str) -> Arc<Mutex<()>> {
-        let mut map = self.launch_locks.lock().await;
+        let mut map = self.lifecycle_locks.lock().await;
         map.entry(id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    /// Admit one lifecycle operation and serialize it with other operations on
+    /// the same profile. Shutdown takes the exclusive side of `lifecycle_gate`
+    /// first, so an in-flight launch finishes before shutdown collects running
+    /// processes. New operations are rejected once shutdown begins.
+    pub async fn acquire_profile(
+        &self,
+        id: &str,
+    ) -> Result<(OwnedRwLockReadGuard<()>, OwnedMutexGuard<()>), ApiError> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(ApiError::service_unavailable("daemon is shutting down"));
+        }
+        let gate = self.lifecycle_gate.clone().read_owned().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(ApiError::service_unavailable("daemon is shutting down"));
+        }
+        let lock = self.lock_for(id).await;
+        let profile_guard = lock.lock_owned().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(ApiError::service_unavailable("daemon is shutting down"));
+        }
+        Ok((gate, profile_guard))
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub async fn running_count(&self) -> usize {
@@ -109,9 +143,9 @@ impl RuntimeManager {
         check_proxy(&self.sidecar, proxy_url, timeout).await
     }
 
-    pub async fn launch(&self, profile: &Profile, req: LaunchReq) -> Result<LaunchResp, ApiError> {
-        let lock = self.lock_for(&profile.id).await;
-        let _guard = lock.lock().await;
+    pub async fn launch(&self, id: &str, req: LaunchReq) -> Result<LaunchResp, ApiError> {
+        let _guards = self.acquire_profile(id).await?;
+        let profile = load_profile_or_error(&self.data_dir, id)?;
 
         if let Some(existing) = self.get_running(&profile.id).await {
             return Ok(LaunchResp {
@@ -123,14 +157,27 @@ impl RuntimeManager {
             });
         }
 
-        let validated_url = if profile.engine == "chrome" {
-            match req.url.as_deref() {
-                Some(raw) => Some(validate_http_url(raw)?),
-                None => None,
-            }
-        } else {
-            req.url.clone()
+        let mut launch_urls: Vec<String> = match req
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => vec![url.to_string()],
+            None => profile
+                .start_urls
+                .iter()
+                .map(|url| url.trim())
+                .filter(|url| !url.is_empty())
+                .map(str::to_string)
+                .collect(),
         };
+        if profile.engine == "chrome" {
+            launch_urls = launch_urls
+                .into_iter()
+                .map(|url| validate_http_url(&url))
+                .collect::<Result<Vec<_>, _>>()?;
+        }
 
         let mut proxy_probe: Option<ProxyCheckResp> = None;
         if let Some(ref proxy_url) = profile.proxy_url {
@@ -149,16 +196,30 @@ impl RuntimeManager {
             }
         }
 
+        let generation = self.next_generation();
         if profile.engine == "chrome" {
             return self
-                .launch_chrome(profile, req.headless.unwrap_or(profile.headless), validated_url, proxy_probe)
+                .launch_chrome(
+                    &profile,
+                    req.headless.unwrap_or(profile.headless),
+                    launch_urls,
+                    proxy_probe,
+                    generation,
+                )
                 .await;
         }
 
-        self.launch_camoucat(profile, req).await
+        self.launch_camoucat(&profile, req, launch_urls, generation)
+            .await
     }
 
-    async fn launch_camoucat(&self, profile: &Profile, req: LaunchReq) -> Result<LaunchResp, ApiError> {
+    async fn launch_camoucat(
+        &self,
+        profile: &Profile,
+        req: LaunchReq,
+        launch_urls: Vec<String>,
+        generation: u64,
+    ) -> Result<LaunchResp, ApiError> {
         let port = allocate_free_port().map_err(|e| {
             ApiError::internal("PORT_ALLOC_FAILED", format!("failed to allocate port: {e}"))
         })?;
@@ -169,7 +230,8 @@ impl RuntimeManager {
             "preset": profile.preset,
             "proxy_url": profile.proxy_url,
             "headless": req.headless.unwrap_or(profile.headless),
-            "url": req.url,
+            "url": launch_urls.first(),
+            "start_urls": launch_urls,
             "ws_path": "camoucat",
             "port": port,
         });
@@ -193,6 +255,8 @@ impl RuntimeManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -217,12 +281,28 @@ impl RuntimeManager {
             }
         };
 
-        let stdout = child.stdout.take().ok_or_else(|| {
-            ApiError::internal("SIDECAR_FAILED", "missing sidecar stdout pipe")
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            ApiError::internal("SIDECAR_FAILED", "missing sidecar stderr pipe")
-        })?;
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                terminate_child_tree(&mut child, pid, true).await;
+                let _ = std::fs::remove_file(&launch_cfg_path);
+                return Err(ApiError::internal(
+                    "SIDECAR_FAILED",
+                    "missing sidecar stdout pipe",
+                ));
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(stderr) => stderr,
+            None => {
+                terminate_child_tree(&mut child, pid, true).await;
+                let _ = std::fs::remove_file(&launch_cfg_path);
+                return Err(ApiError::internal(
+                    "SIDECAR_FAILED",
+                    "missing sidecar stderr pipe",
+                ));
+            }
+        };
 
         let stderr_tail = Arc::new(StdMutex::new(String::new()));
         let stderr_tail_clone = stderr_tail.clone();
@@ -251,8 +331,7 @@ impl RuntimeManager {
         let ws = match ready_res {
             Ok(Ok(ws)) => ws,
             Ok(Err(reason)) => {
-                send_signal(pid, libc::SIGKILL);
-                let _ = child.wait().await;
+                terminate_child_tree(&mut child, pid, true).await;
                 let _ = tokio::time::timeout(Duration::from_millis(500), stderr_task).await;
                 let _ = std::fs::remove_file(&launch_cfg_path);
                 let tail = read_stderr_tail(&stderr_tail);
@@ -264,8 +343,7 @@ impl RuntimeManager {
                 return Err(ApiError::internal("SIDECAR_FAILED", msg));
             }
             Err(_) => {
-                send_signal(pid, libc::SIGKILL);
-                let _ = child.wait().await;
+                terminate_child_tree(&mut child, pid, true).await;
                 let _ = tokio::time::timeout(Duration::from_millis(500), stderr_task).await;
                 let _ = std::fs::remove_file(&launch_cfg_path);
                 let tail = read_stderr_tail(&stderr_tail);
@@ -286,8 +364,9 @@ impl RuntimeManager {
             port,
             ws: Some(ws.clone()),
             cdp: None,
-            is_process_group: false,
+            is_process_group: true,
             intentionally_stopped: intentionally_stopped.clone(),
+            generation,
         };
 
         self.running
@@ -304,6 +383,7 @@ impl RuntimeManager {
             ws: Some(ws.clone()),
             cdp: None,
             started_at: Utc::now(),
+            generation,
         };
         if let Err(e) = storage::write_run_marker(&self.data_dir, &marker) {
             eprintln!("warning: failed to write run marker for {}: {e}", profile.id);
@@ -322,11 +402,11 @@ impl RuntimeManager {
 
             {
                 let mut map = running_map.write().await;
-                if map.get(&profile_id).map(|p| p.pid) == Some(pid) {
+                if map.get(&profile_id).map(|p| p.generation) == Some(generation) {
                     map.remove(&profile_id);
                 }
             }
-            storage::remove_run_marker(&data_dir, &profile_id);
+            storage::remove_run_marker_if_matches(&data_dir, &profile_id, pid, generation);
 
             if !intentionally_stopped.load(Ordering::SeqCst) {
                 let reason = match exit_status {
@@ -352,8 +432,9 @@ impl RuntimeManager {
         &self,
         profile: &Profile,
         headless: bool,
-        url: Option<String>,
+        urls: Vec<String>,
         proxy_probe: Option<ProxyCheckResp>,
+        generation: u64,
     ) -> Result<LaunchResp, ApiError> {
         let chrome_bin = config::resolve_chrome_bin().map_err(|searched| {
             let paths = searched
@@ -411,7 +492,7 @@ impl RuntimeManager {
             user_data_dir: &user_data_dir,
             port,
             headless,
-            url: url.as_deref(),
+            urls: &urls,
         });
 
         let mut cmd = Command::new(&chrome_bin);
@@ -440,21 +521,37 @@ impl RuntimeManager {
             }
         };
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| ApiError::internal("ENGINE_FAILED", "missing chrome stdout pipe"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| ApiError::internal("ENGINE_FAILED", "missing chrome stderr pipe"))?;
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                terminate_child_tree(&mut child, pid, true).await;
+                return Err(ApiError::internal(
+                    "ENGINE_FAILED",
+                    "missing chrome stdout pipe",
+                ));
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(stderr) => stderr,
+            None => {
+                terminate_child_tree(&mut child, pid, true).await;
+                return Err(ApiError::internal(
+                    "ENGINE_FAILED",
+                    "missing chrome stderr pipe",
+                ));
+            }
+        };
 
-        let opened_log = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .await
-            .ok();
+        let opened_log = match open_log_file(&log_path) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                eprintln!(
+                    "warning: failed to open engine log {}: {e}",
+                    log_path.display()
+                );
+                None
+            }
+        };
         let shared_log = Arc::new(Mutex::new(opened_log));
         let log_tail = Arc::new(StdMutex::new(String::new()));
 
@@ -471,10 +568,18 @@ impl RuntimeManager {
 
         let ready_timeout = config::chrome_ready_timeout();
         let version_url = format!("http://127.0.0.1:{port}/json/version");
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|e| ApiError::internal("ENGINE_FAILED", format!("failed building http client: {e}")))?;
+        let http = match reqwest::Client::builder().no_proxy().build() {
+            Ok(client) => client,
+            Err(e) => {
+                terminate_child_tree(&mut child, pid, true).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), stdout_task).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), stderr_task).await;
+                return Err(ApiError::internal(
+                    "ENGINE_FAILED",
+                    format!("failed building http client: {e}"),
+                ));
+            }
+        };
 
         let deadline = tokio::time::Instant::now() + ready_timeout;
         let ready_err: Option<String> = loop {
@@ -522,8 +627,7 @@ impl RuntimeManager {
         };
 
         if let Some(reason) = ready_err {
-            send_group_signal(pid, libc::SIGKILL);
-            let _ = child.wait().await;
+            terminate_child_tree(&mut child, pid, true).await;
             let _ = tokio::time::timeout(Duration::from_millis(500), stdout_task).await;
             let _ = tokio::time::timeout(Duration::from_millis(500), stderr_task).await;
             let tail = read_stderr_tail(&log_tail);
@@ -544,6 +648,7 @@ impl RuntimeManager {
             cdp: Some(cdp.clone()),
             is_process_group: true,
             intentionally_stopped: intentionally_stopped.clone(),
+            generation,
         };
 
         self.running
@@ -560,6 +665,7 @@ impl RuntimeManager {
             ws: None,
             cdp: Some(cdp.clone()),
             started_at: Utc::now(),
+            generation,
         };
         if let Err(e) = storage::write_run_marker(&self.data_dir, &marker) {
             eprintln!("warning: failed to write run marker for {}: {e}", profile.id);
@@ -577,11 +683,11 @@ impl RuntimeManager {
 
             {
                 let mut map = running_map.write().await;
-                if map.get(&profile_id).map(|p| p.pid) == Some(pid) {
+                if map.get(&profile_id).map(|p| p.generation) == Some(generation) {
                     map.remove(&profile_id);
                 }
             }
-            storage::remove_run_marker(&data_dir, &profile_id);
+            storage::remove_run_marker_if_matches(&data_dir, &profile_id, pid, generation);
 
             if !intentionally_stopped.load(Ordering::SeqCst) {
                 let reason = match exit_status {
@@ -604,6 +710,11 @@ impl RuntimeManager {
     }
 
     pub async fn stop(&self, id: &str) -> Result<bool, ApiError> {
+        let _guards = self.acquire_profile(id).await?;
+        self.stop_locked(id).await
+    }
+
+    pub(crate) async fn stop_locked(&self, id: &str) -> Result<bool, ApiError> {
         let proc_info = match self.get_running(id).await {
             Some(p) => p,
             None => return Ok(false),
@@ -617,7 +728,13 @@ impl RuntimeManager {
 
         let deadline = tokio::time::Instant::now() + STOP_GRACE_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
-            if self.get_running(id).await.map(|p| p.pid) != Some(proc_info.pid) {
+            if self.get_running(id).await.map(|p| p.generation) != Some(proc_info.generation) {
+                storage::remove_run_marker_if_matches(
+                    &self.data_dir,
+                    id,
+                    proc_info.pid,
+                    proc_info.generation,
+                );
                 return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -631,26 +748,32 @@ impl RuntimeManager {
         }
         let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         while tokio::time::Instant::now() < kill_deadline {
-            if self.get_running(id).await.map(|p| p.pid) != Some(proc_info.pid) {
+            if self.get_running(id).await.map(|p| p.generation) != Some(proc_info.generation) {
+                storage::remove_run_marker_if_matches(
+                    &self.data_dir,
+                    id,
+                    proc_info.pid,
+                    proc_info.generation,
+                );
                 return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        {
-            let mut map = self.running.write().await;
-            if map.get(id).map(|p| p.pid) == Some(proc_info.pid) {
-                map.remove(id);
-            }
-        }
-        storage::remove_run_marker(&self.data_dir, id);
-        Ok(true)
+        Err(ApiError::internal(
+            "STOP_FAILED",
+            format!("profile {id} did not exit after SIGKILL"),
+        ))
     }
 
     pub async fn shutdown_all(&self) {
+        // Take the exclusive gate first: waiting for all admitted operations
+        // (including launches that have not registered in `running` yet).
+        let _gate = self.lifecycle_gate.write().await;
+        self.closing.store(true, Ordering::SeqCst);
         let ids: Vec<String> = self.running.read().await.keys().cloned().collect();
         for id in ids {
-            let _ = self.stop(&id).await;
+            let _ = self.stop_locked(&id).await;
         }
     }
 }
@@ -667,6 +790,16 @@ pub fn build_sidecar_command(target: &SidecarTarget) -> Command {
 }
 
 pub async fn draw_preset(target: &SidecarTarget, os: &str) -> Result<Value, ApiError> {
+    draw_preset_with_timeout(target, os, Duration::from_secs(30)).await
+}
+
+/// Draw a preset with an explicit deadline. On timeout the child is killed and
+/// reaped before returning, so callers do not leak a hanging helper process.
+pub async fn draw_preset_with_timeout(
+    target: &SidecarTarget,
+    os: &str,
+    timeout: Duration,
+) -> Result<Value, ApiError> {
     let mut cmd = build_sidecar_command(target);
     cmd.arg("draw-preset")
         .arg("--os")
@@ -675,25 +808,69 @@ pub async fn draw_preset(target: &SidecarTarget, os: &str) -> Result<Value, ApiE
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         ApiError::internal("SIDECAR_FAILED", format!("failed to spawn draw-preset: {e}"))
     })?;
 
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
-        .await
-        .map_err(|_| ApiError::internal("SIDECAR_FAILED", "draw-preset timed out"))?
-        .map_err(|e| ApiError::internal("SIDECAR_FAILED", format!("draw-preset wait error: {e}")))?;
+    let stdout = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ApiError::internal(
+                "SIDECAR_FAILED",
+                "missing draw-preset stdout pipe",
+            ));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ApiError::internal(
+                "SIDECAR_FAILED",
+                "missing draw-preset stderr pipe",
+            ));
+        }
+    };
+    let stdout_task = tokio::spawn(read_pipe_to_end(stdout));
+    let stderr_task = tokio::spawn(read_pipe_to_end(stderr));
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ApiError::internal(
+                "SIDECAR_FAILED",
+                format!("draw-preset wait error: {e}"),
+            ));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), stdout_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), stderr_task).await;
+            return Err(ApiError::internal(
+                "SIDECAR_FAILED",
+                "draw-preset timed out",
+            ));
+        }
+    };
+
+    let stdout = await_pipe(stdout_task, "stdout").await?;
+    let stderr = await_pipe(stderr_task, "stderr").await?;
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr);
         let msg = format_sidecar_failure(
-            &format!("draw-preset exited with {}", output.status),
-            stderr.trim(),
+            &format!("draw-preset exited with {status}"),
+            stderr_text.trim(),
         );
         return Err(ApiError::internal("SIDECAR_FAILED", msg));
     }
 
-    let val: Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+    let val: Value = serde_json::from_slice(&stdout).map_err(|e| {
         ApiError::internal(
             "SIDECAR_FAILED",
             format!("invalid JSON from draw-preset: {e}"),
@@ -708,6 +885,33 @@ pub async fn draw_preset(target: &SidecarTarget, os: &str) -> Result<Value, ApiE
     Ok(val)
 }
 
+async fn read_pipe_to_end<R: AsyncRead + Unpin>(mut reader: R) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await?;
+    Ok(bytes)
+}
+
+async fn await_pipe(
+    task: tokio::task::JoinHandle<std::io::Result<Vec<u8>>>,
+    name: &str,
+) -> Result<Vec<u8>, ApiError> {
+    match tokio::time::timeout(Duration::from_secs(2), task).await {
+        Ok(Ok(Ok(bytes))) => Ok(bytes),
+        Ok(Ok(Err(e))) => Err(ApiError::internal(
+            "SIDECAR_FAILED",
+            format!("failed to read draw-preset {name}: {e}"),
+        )),
+        Ok(Err(e)) => Err(ApiError::internal(
+            "SIDECAR_FAILED",
+            format!("failed to join draw-preset {name} reader: {e}"),
+        )),
+        Err(_) => Err(ApiError::internal(
+            "SIDECAR_FAILED",
+            format!("timed out reading draw-preset {name}"),
+        )),
+    }
+}
+
 pub async fn check_proxy(
     target: &SidecarTarget,
     proxy_url: &str,
@@ -720,6 +924,8 @@ pub async fn check_proxy(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn().map_err(|e| {
         ApiError::internal("SIDECAR_FAILED", format!("failed to spawn proxy-check: {e}"))
@@ -733,6 +939,9 @@ pub async fn check_proxy(
     let status = match wait_res {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
+            if let Some(p) = pid {
+                terminate_child_tree(&mut child, p, cfg!(unix)).await;
+            }
             return Ok(ProxyCheckResp {
                 ok: false,
                 exit_ip: None,
@@ -747,9 +956,11 @@ pub async fn check_proxy(
         }
         Err(_) => {
             if let Some(p) = pid {
-                send_signal(p, libc::SIGKILL);
+                terminate_child_tree(&mut child, p, cfg!(unix)).await;
+            } else {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
             }
-            let _ = child.wait().await;
             return Ok(ProxyCheckResp {
                 ok: false,
                 exit_ip: None,
@@ -816,6 +1027,48 @@ fn send_group_signal(pgid: u32, sig: i32) {
     send_signal(pgid, sig);
 }
 
+async fn terminate_child_tree(child: &mut tokio::process::Child, pid: u32, process_group: bool) {
+    if process_group {
+        send_group_signal(pid, libc::SIGKILL);
+    } else {
+        send_signal(pid, libc::SIGKILL);
+    }
+    let _ = child.wait().await;
+}
+
+fn load_profile_or_error(data_dir: &Path, id: &str) -> Result<Profile, ApiError> {
+    if !storage::validate_profile_id(id) {
+        return Err(ApiError::bad_request("INVALID_ID", "invalid profile id"));
+    }
+    match storage::load_profile(data_dir, id) {
+        Ok(profile) => Ok(profile),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(ApiError::not_found(format!("profile {id} not found")))
+        }
+        Err(e) => Err(ApiError::internal(
+            "STORAGE_ERROR",
+            format!("failed to load profile {id}: {e}"),
+        )),
+    }
+}
+
+fn open_log_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(tokio::fs::File::from_std(file))
+}
+
 #[derive(Clone, Debug)]
 pub struct ChromeLaunchSpec<'a> {
     pub chrome_seed: u32,
@@ -826,7 +1079,7 @@ pub struct ChromeLaunchSpec<'a> {
     pub user_data_dir: &'a Path,
     pub port: u16,
     pub headless: bool,
-    pub url: Option<&'a str>,
+    pub urls: &'a [String],
 }
 
 /// Map profile OS to `--fingerprint-platform-version`.
@@ -925,12 +1178,11 @@ pub fn build_chrome_launch_args(spec: ChromeLaunchSpec<'_>) -> Vec<String> {
         args.push("--headless=new".to_string());
     }
 
-    let target_url = spec
-        .url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("about:blank");
-    args.push(target_url.to_string());
+    if spec.urls.is_empty() {
+        args.push("about:blank".to_string());
+    } else {
+        args.extend(spec.urls.iter().cloned());
+    }
 
     args
 }
@@ -949,8 +1201,15 @@ async fn pump_stream_to_log<R: AsyncRead + Unpin>(
                 {
                     let mut guard = log_file.lock().await;
                     if let Some(ref mut f) = *guard {
-                        let _ = f.write_all(chunk).await;
-                        let _ = f.flush().await;
+                        let result = async {
+                            f.write_all(chunk).await?;
+                            f.flush().await
+                        }
+                        .await;
+                        if let Err(e) = result {
+                            eprintln!("warning: failed to write engine log: {e}");
+                            *guard = None;
+                        }
                     }
                 }
                 let text = String::from_utf8_lossy(chunk);
@@ -984,12 +1243,16 @@ async fn pump_stderr(
     log_path: PathBuf,
     tail_buf: Arc<StdMutex<String>>,
 ) {
-    let mut log_file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .await
-        .ok();
+    let mut log_file = match open_log_file(&log_path) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            eprintln!(
+                "warning: failed to open sidecar log {}: {e}",
+                log_path.display()
+            );
+            None
+        }
+    };
 
     let mut buf = [0u8; 4096];
     loop {
@@ -998,8 +1261,18 @@ async fn pump_stderr(
             Ok(n) => {
                 let chunk = &buf[..n];
                 if let Some(ref mut f) = log_file {
-                    let _ = f.write_all(chunk).await;
-                    let _ = f.flush().await;
+                    let result = async {
+                        f.write_all(chunk).await?;
+                        f.flush().await
+                    }
+                    .await;
+                    if let Err(e) = result {
+                        eprintln!(
+                            "warning: failed to write sidecar log {}: {e}",
+                            log_path.display()
+                        );
+                        log_file = None;
+                    }
                 }
                 let text = String::from_utf8_lossy(chunk);
                 if let Ok(mut guard) = tail_buf.lock() {
