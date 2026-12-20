@@ -31,7 +31,7 @@
 | `ipleak` | 出口 IP 与属地一致，`No forwarded IP detected.` | — |
 | `creepjs` | 正常生成稳定 `FP ID` | — |
 | `navigator.webdriver` | `false` | — |
-| UA-CH (`platformVersion`) | `15.2.0`（macOS 配置） | 与 `--fingerprint-platform-version` 一致 |
+| UA-CH (`platformVersion`) | `15.2.0`（历史基线） | 当时由 `--fingerprint-platform-version` 固定；当前版本 macOS 配置使用宿主真实版本号（如 `27.3.0`） |
 | WebGL 渲染器 | `Google Inc. (Apple)` / `ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)` | **暴露宿主真 GPU**（见下文已知限制） |
 
 ---

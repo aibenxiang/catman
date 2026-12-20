@@ -93,8 +93,11 @@
 | `--password-store=basic` | 固定开启 | 与 `--use-mock-keychain` 配合以明文存储本地测试 Cookie |
 | `--fingerprint=<seed>` | 非零 `u32` | 创建 profile 时自动抽取，支持 `redraw` 重抽 |
 | `--fingerprint-platform=<os>` | `macos` / `windows` / `linux` | 与 profile `os` 一致 |
-| `--fingerprint-platform-version=<ver>` | `15.2.0` / `10.0.0` / `6.8.0` | 按 OS 查表映射 |
+| `--fingerprint-platform-version=<ver>` | macOS 使用宿主真实版本（如 `27.3.0`）；模拟 Windows/Linux 用 `10.0.0` / `6.8.0` | 避免 UA-CH 与宿主/其他指纹信号不一致 |
 | `--fingerprint-brand=Chrome` | 固定 `Chrome` | 对应 UA-CH 品牌信息 |
+| `--fingerprint-brand-version=<ver>` | `148.0.7778.215` | 与锁定的 Chromium 二进制版本一致 |
+| `--fingerprint-hardware-concurrency=<n>` | 宿主逻辑 CPU 核数（如 `14`） | 覆盖 seed 随机值，避免不真实核数 |
+| `--disable-spoofing=gpu` | 固定开启（Chrome 144+） | 保留真实 GPU 字符串（如 `Apple M4 Pro`），避免种子把 GPU 名称改写 |
 | `--timezone=<tz>` | 代理出口 `timezone` | 仅在配置代理且 `proxy-check` 返回时区时传入 |
 | `--lang=<lang>` | 出口国家映射（无代理固定 `en-US`） | `US→en-US`, `GB→en-GB`, `CA→en-CA`, `AU→en-AU`, `JP→ja-JP`, `KR→ko-KR`, `SG→en-US`, `DE→de-DE`, `FR→fr-FR`, `CN→zh-CN`, `TW→zh-TW`, `HK→zh-HK` |
 | `--accept-lang=<lang>,<base>` | 如 `en-US,en` | 与 `--lang` 联动 |
@@ -104,6 +107,8 @@
 | `--no-first-run` / `--no-default-browser-check` | 固定开启 | 跳过首次引导弹窗 |
 | `--headless=new` | 仅 `headless=true` 时追加 | 新版无头模式 |
 | 末尾位置参数 | 校验后的 `http/https` URL 列表或 `about:blank` | 来自 `POST /launch` 的可选 `url`（覆盖）或 profile 的 `start_urls` |
+
+> `navigator.deviceMemory` 在 Chrome 148 中由 `--fingerprint` 种子在 `8/16/32` 中选择（无独立覆盖参数）；profile 选种时应确保其值与本机内存档位一致（本机 48 GB 对应 `32`）。
 
 4. 以 `process_group(0)` 启动进程，使用 `.no_proxy()` 客户端每 50ms 轮询 `GET http://127.0.0.1:<port>/json/version`（默认超时 30s）。
 5. 末尾 URL 列表来自 `POST /launch` 的显式单个 `url`（覆盖），否则按 profile 的 `start_urls` 顺序传入；为空才回落 `about:blank`。Camoucat 原始 WebSocket 不自动导航，`catman_session.py` 在新 context 上按 `start_urls` 打开页面。

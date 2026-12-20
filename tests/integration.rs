@@ -884,6 +884,8 @@ fn chrome_launch_args_and_bin_resolution() {
     let mac_args = build_chrome_launch_args(ChromeLaunchSpec {
         chrome_seed: 2023,
         os: "macos",
+        platform_version: "27.3.0",
+        hardware_concurrency: Some(14),
         timezone: Some("America/Los_Angeles"),
         country: Some("US"),
         proxy_url: Some("socks5://203.0.113.10:1080"),
@@ -899,8 +901,11 @@ fn chrome_launch_args_and_bin_resolution() {
             "--password-store=basic",
             "--fingerprint=2023",
             "--fingerprint-platform=macos",
-            "--fingerprint-platform-version=15.2.0",
+            "--fingerprint-platform-version=27.3.0",
             "--fingerprint-brand=Chrome",
+            "--fingerprint-brand-version=148.0.7778.215",
+            "--fingerprint-hardware-concurrency=14",
+            "--disable-spoofing=gpu",
             "--timezone=America/Los_Angeles",
             "--lang=en-US",
             "--accept-lang=en-US,en",
@@ -917,6 +922,8 @@ fn chrome_launch_args_and_bin_resolution() {
     let win_args = build_chrome_launch_args(ChromeLaunchSpec {
         chrome_seed: 42,
         os: "windows",
+        platform_version: "10.0.0",
+        hardware_concurrency: Some(14),
         timezone: Some("Asia/Tokyo"),
         country: Some("JP"),
         proxy_url: Some("http://127.0.0.1:8080"),
@@ -927,6 +934,9 @@ fn chrome_launch_args_and_bin_resolution() {
     });
     assert!(win_args.contains(&"--fingerprint-platform=windows".to_string()));
     assert!(win_args.contains(&"--fingerprint-platform-version=10.0.0".to_string()));
+    assert!(win_args.contains(&"--fingerprint-brand-version=148.0.7778.215".to_string()));
+    assert!(win_args.contains(&"--fingerprint-hardware-concurrency=14".to_string()));
+    assert!(win_args.contains(&"--disable-spoofing=gpu".to_string()));
     assert!(win_args.contains(&"--timezone=Asia/Tokyo".to_string()));
     assert!(win_args.contains(&"--lang=ja-JP".to_string()));
     assert!(win_args.contains(&"--accept-lang=ja-JP,ja".to_string()));
@@ -936,6 +946,8 @@ fn chrome_launch_args_and_bin_resolution() {
     let linux_args = build_chrome_launch_args(ChromeLaunchSpec {
         chrome_seed: 99,
         os: "linux",
+        platform_version: "6.8.0",
+        hardware_concurrency: None,
         timezone: Some("Europe/Berlin"),
         country: Some("DE"),
         proxy_url: None,
@@ -946,10 +958,17 @@ fn chrome_launch_args_and_bin_resolution() {
     });
     assert!(linux_args.contains(&"--fingerprint-platform=linux".to_string()));
     assert!(linux_args.contains(&"--fingerprint-platform-version=6.8.0".to_string()));
+    assert!(linux_args.contains(&"--fingerprint-brand-version=148.0.7778.215".to_string()));
+    assert!(linux_args.contains(&"--disable-spoofing=gpu".to_string()));
+    assert!(!linux_args.iter().any(|a| a.starts_with("--fingerprint-hardware-concurrency=")));
     assert!(linux_args.contains(&"--lang=en-US".to_string()));
     assert!(linux_args.contains(&"--accept-lang=en-US,en".to_string()));
     assert!(!linux_args.iter().any(|a| a.starts_with("--timezone=")));
     assert!(!linux_args.iter().any(|a| a.starts_with("--proxy-server=")));
+    if cfg!(target_os = "macos") {
+        let host_version = catman::sidecar::host_platform_version("macos");
+        assert_eq!(host_version.split('.').count(), 3, "unexpected macOS version: {host_version}");
+    }
 
     // Country -> language table
     let cases = [

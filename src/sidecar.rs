@@ -483,9 +483,15 @@ impl RuntimeManager {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let platform_version = host_platform_version(&profile.os);
+        let hardware_concurrency = std::thread::available_parallelism()
+            .ok()
+            .and_then(|n| u32::try_from(n.get()).ok());
         let args = build_chrome_launch_args(ChromeLaunchSpec {
             chrome_seed: seed,
             os: &profile.os,
+            platform_version: &platform_version,
+            hardware_concurrency,
             timezone,
             country,
             proxy_url,
@@ -1073,6 +1079,8 @@ fn open_log_file(path: &Path) -> std::io::Result<tokio::fs::File> {
 pub struct ChromeLaunchSpec<'a> {
     pub chrome_seed: u32,
     pub os: &'a str,
+    pub platform_version: &'a str,
+    pub hardware_concurrency: Option<u32>,
     pub timezone: Option<&'a str>,
     pub country: Option<&'a str>,
     pub proxy_url: Option<&'a str>,
@@ -1082,7 +1090,7 @@ pub struct ChromeLaunchSpec<'a> {
     pub urls: &'a [String],
 }
 
-/// Map profile OS to `--fingerprint-platform-version`.
+/// Fallback `--fingerprint-platform-version` values for simulated platforms.
 pub fn chrome_platform_version(os: &str) -> &'static str {
     match os {
         "macos" => "15.2.0",
@@ -1090,6 +1098,31 @@ pub fn chrome_platform_version(os: &str) -> &'static str {
         "linux" => "6.8.0",
         _ => "15.2.0",
     }
+}
+
+/// Use the real macOS version for a native macOS profile so User-Agent
+/// Client Hints stay consistent with the host; keep simulated OS defaults
+/// for other platforms.
+pub fn host_platform_version(os: &str) -> String {
+    if os == "macos" {
+        if let Ok(output) = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+        {
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !raw.is_empty() {
+                    let parts: Vec<&str> = raw.split('.').filter(|s| !s.is_empty()).collect();
+                    return match parts.len() {
+                        1 => format!("{}.0.0", parts[0]),
+                        2 => format!("{}.0", raw),
+                        _ => raw,
+                    };
+                }
+            }
+        }
+    }
+    chrome_platform_version(os).to_string()
 }
 
 /// Map proxy exit ISO country code to `--lang` value.
@@ -1149,12 +1182,20 @@ pub fn build_chrome_launch_args(spec: ChromeLaunchSpec<'_>) -> Vec<String> {
         "--password-store=basic".to_string(),
         format!("--fingerprint={}", spec.chrome_seed),
         format!("--fingerprint-platform={}", spec.os),
-        format!(
-            "--fingerprint-platform-version={}",
-            chrome_platform_version(spec.os)
-        ),
+        format!("--fingerprint-platform-version={}", spec.platform_version),
         "--fingerprint-brand=Chrome".to_string(),
+        format!(
+            "--fingerprint-brand-version={}",
+            crate::config::CHROME_BROWSER_VERSION
+        ),
     ];
+
+    if let Some(cores) = spec.hardware_concurrency {
+        args.push(format!("--fingerprint-hardware-concurrency={cores}"));
+    }
+    // GPU renderer spoofing on Chrome 139+ can rewrite Apple M-series names
+    // (e.g. "Apple M4 Pro" -> "Apple M4"); expose the real host GPU instead.
+    args.push("--disable-spoofing=gpu".to_string());
 
     if proxy.is_some() {
         if let Some(tz) = spec.timezone.map(str::trim).filter(|s| !s.is_empty()) {

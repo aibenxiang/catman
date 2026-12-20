@@ -59,6 +59,11 @@
 - **GUI / 输入 / 分发**：GUI 丢弃切换 profile 后的旧详情回调、清除快照前二次确认、去除非运行期可见的编译期仓库路径回退并优先查找 `~/.local/bin/catman`；Chrome 启动传全部 `start_urls`，会话助手在新建 context 打开它们；`gui/package-lock.json` 指向官方 npm registry。
 - **验证基线**：新增生命周期竞态、关闭 in-flight、marker 代次、storage-state 412、超时进程组回收与 CLI 等 Rust 用例，离线集成测试 **17 项**；新增 Python mock 单测 **7 项**；均不依赖真实浏览器或外网。发布元数据补齐 `requirements.lock`、Cargo ≥1.78 / lockfile v4 说明与 `NOTICE` 许可范围。
 
+### Chrome 指纹一致性修正
+
+- Chrome 启动参数现在使用宿主真实 macOS 版本、逻辑 CPU 核数，并传入 `--fingerprint-brand-version=148.0.7778.215`；同时加 `--disable-spoofing=gpu`，避免 seed 把 `Apple M4 Pro` 改成 `Apple M4`。
+- `navigator.deviceMemory` 在 Chrome 148 由 seed 决定；测试 profile 选用产生 32 GB 档位的 seed 后，实测 `hardwareConcurrency=14`、`deviceMemory=32`、GPU `Apple M4 Pro`、`platformVersion=27.3.0`、UA-CH 完整版本 `148.0.7778.215`，并在同一视频上连续播放超过 30 秒。
+
 ### 图标设计（Candidate A 方案）
 
 - 采用「经典旋转弧外圈 + 白间隔环 + 中心双半脑（左暖珊瑚有机脑回 / 右冷青蓝机械电路）」的 **Candidate A** 构图；

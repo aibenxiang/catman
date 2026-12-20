@@ -9,6 +9,7 @@ pub const DEFAULT_URL: &str = "http://127.0.0.1:41080";
 pub const DEFAULT_PORT: u16 = 41080;
 pub const DEFAULT_PYTHON: &str = "python3";
 pub const CHROME_REL_PATH: &str = "engines/Chromium-148.app/Contents/MacOS/Chromium";
+pub const CHROME_BROWSER_VERSION: &str = "148.0.7778.215";
 pub const DEFAULT_CHROME_READY_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Clone, Debug)]
