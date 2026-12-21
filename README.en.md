@@ -6,6 +6,8 @@ A local dual-engine fingerprint browser profile manager for macOS (arm64): a Rus
 
 `catman` is local-first and built for agent-friendly automation. It exposes a `127.0.0.1` Bearer-authenticated REST API, CLI commands, Playwright/CDP session helpers with automatic storage persistence, and a lightweight Tauri 2 desktop GUI.
 
+> 🎬 Video (AI 本相 EP18, Chinese): [自动化接口要付费？我们用 Agent 做了一个开源浏览器管理器](https://www.youtube.com/watch?v=q9vNCID8rrw)
+
 ---
 
 ## Features

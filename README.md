@@ -6,6 +6,8 @@
 >
 > **English Summary:** `catman` is a local-first dual-engine fingerprint browser profile manager for macOS (arm64), written in Rust with a Python sidecar (`camoucat`) and native `fingerprint-chromium` support. It exposes a `127.0.0.1` Bearer-authenticated REST API, CLI, Playwright/CDP session helpers with automatic storage persistence, and a lightweight Tauri 2 desktop GUI.
 
+> 🎬 视频介绍（AI 本相 EP18）：[自动化接口要付费？我们用 Agent 做了一个开源浏览器管理器](https://www.youtube.com/watch?v=q9vNCID8rrw)
+
 ---
 
 ## 核心特性（Features）

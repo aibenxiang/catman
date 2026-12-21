@@ -6,6 +6,8 @@ Loka administrilo de retumilaj profilaroj kun fingrospuroj, kun du motoroj por m
 
 `catman` estas unue loka kaj konstruita por facila aŭtomatigo fare de agentoj. Ĝi elmetas `127.0.0.1`-an REST API kun Bearer-akreditilo, CLI-komandojn, Playwright/CDP-sesiajn helpilojn kun aŭtomata konservado de stato, kaj malpezan Tauri 2 labortablan GUI.
 
+> 🎬 Video (AI 本相 EP18, ĉine): [自动化接口要付费？我们用 Agent 做了一个开源浏览器管理器](https://www.youtube.com/watch?v=q9vNCID8rrw)
+
 ---
 
 ## Trajtoj
